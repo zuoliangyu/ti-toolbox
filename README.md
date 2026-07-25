@@ -52,6 +52,8 @@ CCS → Keil 时，如果工程使用了 SysConfig，请先在 CCS 中构建一�
 
 工具会更新 SDK 中的 Keil SysConfig 配置，并写入当前用户的 Keil Tools 菜单。修改 SDK 文件前会创建 `.ti-toolbox.bak` 备份，已有的其他 Keil Tools 项目不会被覆盖。
 
+从 v0.2.1 起，工具统一通过官方 `sysconfig_gui.bat` 启动 SysConfig，并为命令路径添加引号，兼容 SysConfig 1.28.0 和包含空格的安装目录。
+
 ## 构建验证
 
 - CCS 验证默认复制工程到临时目录，再执行 Clean、Full Build 和严格链接，不修改源工程。

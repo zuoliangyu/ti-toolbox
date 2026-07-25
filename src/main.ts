@@ -211,7 +211,7 @@ app.innerHTML = `
             </label>
             <label>
               <span id="sysconfig-label">SysConfig 根目录（可选）</span>
-              <div class="path-control"><input id="sysconfig-path" readonly placeholder="需包含 nw/nw.exe 与 sysconfig_cli.bat" /><button id="pick-sysconfig">浏览</button></div>
+              <div class="path-control"><input id="sysconfig-path" readonly placeholder="需包含 sysconfig_gui.bat 与 sysconfig_cli.bat" /><button id="pick-sysconfig">浏览</button></div>
             </label>
             <label class="search-depth-field">
               <span>工具目录向下搜索层级</span>

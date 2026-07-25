@@ -280,7 +280,7 @@ pub fn discover_environment(request: &EnvironmentRequest) -> Result<EnvironmentD
         sysconfig_path: sysconfig.as_ref().map(|path| path_text(path)),
         sysconfig_executable: sysconfig
             .as_ref()
-            .map(|path| path_text(&sysconfig_nw_executable(path))),
+            .map(|path| path_text(&sysconfig_gui_executable(path))),
         warnings,
     })
 }
@@ -304,7 +304,7 @@ pub fn discover_keil_environment(
     }
     if sysconfig.is_none() {
         warnings.push(
-            "未找到带图形界面的 SysConfig（需包含 nw/nw.exe）；一键配置前需要手动选择或独立安装"
+            "未找到带图形界面的 SysConfig（需包含 sysconfig_gui.bat）；一键配置前需要手动选择或独立安装"
                 .into(),
         );
     }
@@ -319,7 +319,7 @@ pub fn discover_keil_environment(
         sysconfig_path: sysconfig.as_ref().map(|path| path_text(path)),
         sysconfig_executable: sysconfig
             .as_ref()
-            .map(|path| path_text(&sysconfig_nw_executable(path))),
+            .map(|path| path_text(&sysconfig_gui_executable(path))),
         warnings,
     })
 }
@@ -525,29 +525,18 @@ fn discover_sysconfig(selected: &str, ccs_executable: Option<&Path>) -> Option<P
 }
 
 fn normalize_sysconfig_path(path: &Path) -> Option<PathBuf> {
-    if path.is_file()
+    let root = if path.is_file()
         && path
             .file_name()
             .and_then(|value| value.to_str())
-            .is_some_and(|value| value.eq_ignore_ascii_case("nw.exe"))
+            .is_some_and(|value| value.eq_ignore_ascii_case("sysconfig_gui.bat"))
     {
-        let root = path.parent()?.parent()?;
-        return root
-            .join("sysconfig_cli.bat")
-            .is_file()
-            .then(|| root.to_path_buf());
-    }
-    if sysconfig_nw_executable(path).is_file() && path.join("sysconfig_cli.bat").is_file() {
-        return Some(path.to_path_buf());
-    }
-    if path.join("nw.exe").is_file() {
-        let root = path.parent()?;
-        return root
-            .join("sysconfig_cli.bat")
-            .is_file()
-            .then(|| root.to_path_buf());
-    }
-    None
+        path.parent()?
+    } else {
+        path
+    };
+    (sysconfig_gui_executable(root).is_file() && root.join("sysconfig_cli.bat").is_file())
+        .then(|| root.to_path_buf())
 }
 
 fn collect_sysconfig_paths(root: &Path, depth: usize, candidates: &mut Vec<PathBuf>) {
@@ -563,7 +552,7 @@ fn collect_sysconfig_paths(root: &Path, depth: usize, candidates: &mut Vec<PathB
             .file_name()
             .and_then(|value| value.to_str())
             .is_some_and(|value| value.starts_with("sysconfig_"))
-            && sysconfig_nw_executable(&path).is_file()
+            && sysconfig_gui_executable(&path).is_file()
             && path.join("sysconfig_cli.bat").is_file()
         {
             candidates.push(path);
@@ -603,8 +592,8 @@ fn path_text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-fn sysconfig_nw_executable(root: &Path) -> PathBuf {
-    root.join("nw").join("nw.exe")
+fn sysconfig_gui_executable(root: &Path) -> PathBuf {
+    root.join("sysconfig_gui.bat")
 }
 
 pub fn configure_keil_sysconfig(
@@ -617,9 +606,9 @@ pub fn configure_keil_sysconfig(
     let sdk_version = validate_sdk(sdk)?;
     locate_uv4(Path::new(&request.keil_path), request.search_depth)?;
     let sysconfig = normalize_sysconfig_path(Path::new(&request.sysconfig_path))
-        .ok_or("SysConfig 路径无效：未找到 nw/nw.exe")?;
-    let executable = sysconfig_nw_executable(&sysconfig);
-    let command = format!("\"{}\" \"{}\"", executable.display(), sysconfig.display());
+        .ok_or("SysConfig 路径无效：未找到 sysconfig_gui.bat 或 sysconfig_cli.bat")?;
+    let executable = sysconfig_gui_executable(&sysconfig);
+    let command = format!("\"{}\"", executable.display());
     let working_directory = path_text(sdk);
     let arguments = "--compiler keil -s \".metadata\\product.json\" \"#E\"".to_string();
     let title = format!("TI工具箱 SysConfig - SDK {sdk_version}");
@@ -732,9 +721,8 @@ fn render_keil_sysconfig_files(
         &cfg,
         "Command=",
         &format!(
-            "Command=\"{}\" \"{}\"",
-            sysconfig_nw_executable(sysconfig).display(),
-            sysconfig.display()
+            "Command=\"{}\"",
+            sysconfig_gui_executable(sysconfig).display()
         ),
     )?;
     let cfg = replace_config_line(
@@ -2846,14 +2834,14 @@ mod tests {
         let sysconfig = root.join("sysconfig_1.26.2");
         fs::create_dir_all(sdk.join(".metadata")).unwrap();
         fs::create_dir_all(keil.join("UV4")).unwrap();
-        fs::create_dir_all(sysconfig.join("nw")).unwrap();
+        fs::create_dir_all(&sysconfig).unwrap();
         fs::write(
             sdk.join(".metadata/product.json"),
             r#"{"name":"mspm0_sdk","version":"2.10.00.04"}"#,
         )
         .unwrap();
         fs::write(keil.join("UV4/UV4.exe"), "fixture").unwrap();
-        fs::write(sysconfig.join("nw/nw.exe"), "fixture").unwrap();
+        fs::write(sysconfig.join("sysconfig_gui.bat"), "fixture").unwrap();
         fs::write(sysconfig.join("sysconfig_cli.bat"), "fixture").unwrap();
 
         let found = discover_keil_environment(&KeilEnvironmentRequest {
@@ -2872,7 +2860,7 @@ mod tests {
         assert!(found
             .sysconfig_executable
             .as_deref()
-            .is_some_and(|path| path.ends_with("nw.exe")));
+            .is_some_and(|path| path.ends_with("sysconfig_gui.bat")));
         assert!(found.warnings.is_empty());
         fs::remove_dir_all(root).unwrap();
     }
@@ -2883,14 +2871,26 @@ mod tests {
 Mtx0    REG_SZ    User Tool
 Mex0    REG_SZ    C:\tools\user.exe
 Mtx1    REG_SZ    Sysconfig v1.26.2
-Mex1    REG_SZ    "D:\ti\ccs2100\sysconfig_1.26.2\nw\nw.exe" "D:\ti\ccs2100\sysconfig_1.26.2"
+Mex1    REG_SZ    "D:\ti\ccs2100\sysconfig_1.26.2\sysconfig_gui.bat"
 "#;
         assert_eq!(
             choose_keil_tool_slot(
                 registry,
-                r#""D:\ti\ccs2100\sysconfig_1.26.2\nw\nw.exe" "D:\ti\ccs2100\sysconfig_1.26.2""#,
+                r#""D:\ti\ccs2100\sysconfig_1.26.2\sysconfig_gui.bat""#,
             ),
             Some((1, true))
+        );
+
+        let outdated_own_entry = r#"
+Mtx3    REG_SZ    TI工具箱 SysConfig - SDK 2.10.00.04
+Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
+"#;
+        assert_eq!(
+            choose_keil_tool_slot(
+                outdated_own_entry,
+                r#""D:\ti\sysconfig_1.28.0\sysconfig_gui.bat""#,
+            ),
+            Some((3, false))
         );
 
         let without_sysconfig =
@@ -2910,16 +2910,14 @@ Mex1    REG_SZ    "D:\ti\ccs2100\sysconfig_1.26.2\nw\nw.exe" "D:\ti\ccs2100\sysc
             cfg,
             Path::new(r"D:\ti\mspm0_sdk_2_10_00_04"),
             "2.10.00.04",
-            Path::new(r"D:\ti\sysconfig_1.26.2"),
+            Path::new(r"D:\TI Tools\sysconfig_1.28.0"),
         )
         .unwrap();
 
-        assert!(
-            updated_bat.contains(r#"set SYSCFG_PATH="D:\ti\sysconfig_1.26.2\sysconfig_cli.bat""#)
-        );
-        assert!(updated_cfg.contains("[Sysconfig v1.26.2 - MSPM0 SDK v2_10_00_04]"));
-        assert!(updated_cfg
-            .contains(r#"Command="D:\ti\sysconfig_1.26.2\nw\nw.exe" "D:\ti\sysconfig_1.26.2""#));
+        assert!(updated_bat
+            .contains(r#"set SYSCFG_PATH="D:\TI Tools\sysconfig_1.28.0\sysconfig_cli.bat""#));
+        assert!(updated_cfg.contains("[Sysconfig v1.28.0 - MSPM0 SDK v2_10_00_04]"));
+        assert!(updated_cfg.contains(r#"Command="D:\TI Tools\sysconfig_1.28.0\sysconfig_gui.bat""#));
         assert!(updated_cfg.contains(r"Initial Folder=D:\ti\mspm0_sdk_2_10_00_04"));
         assert!(updated_cfg.contains("Arguments=keep"));
     }
