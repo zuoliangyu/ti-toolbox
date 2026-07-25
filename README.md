@@ -59,7 +59,7 @@ CCS → Keil 时，如果工程使用了 SysConfig，请先在 CCS 中构建一�
 ## 构建验证
 
 - CCS → Keil 转换前必须通过严格构建验证。工具默认复制工程到临时目录，先执行普通 Clean、Full Build，再在链接时保留未使用 section；因此普通编译可能没有 Error，严格验证仍可能发现未定义符号等问题。
-- CCS 构建验证支持 CCS 12 的 `eclipsec.exe` 和 CCS 20/21 的 `ccs-serverc.exe` 命令行入口。
+- CCS 构建验证支持 CCS 12 的 `eclipsec.exe` 和 CCS 20/21 的 `ccs-serverc.exe` 命令行入口，并兼容两代 CCS 的临时工作区布局。
 - Keil 验证会调用 `UV4.exe` 构建工程，并根据构建日志判断结果。
 - Keil → CCS 未安装 Keil 时仍可在确认风险后转换；CCS → Keil 未安装 CCS 或严格验证失败时不能转换。
 

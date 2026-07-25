@@ -2,6 +2,8 @@
 
 ## 未发布
 
+## 0.2.2 - 2026-07-25
+
 ### 修复
 
 - CCS → Keil 转换工程恢复 SysConfig 构建前生成步骤，使用带引号的绝对 CLI 和 SDK 路径自动更新 `ti_msp_dl_config.c`、`ti_msp_dl_config.h`。
