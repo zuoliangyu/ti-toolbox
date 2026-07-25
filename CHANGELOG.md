@@ -2,6 +2,12 @@
 
 ## 未发布
 
+### 修复
+
+- CCS → Keil 转换工程恢复 SysConfig 构建前生成步骤，使用带引号的绝对 CLI 和 SDK 路径自动更新 `ti_msp_dl_config.c`、`ti_msp_dl_config.h`。
+- CCS → Keil 转换要求源工程先通过 CCS 严格构建验证，并明确提示普通编译可能因移除未使用 section 而不报告相关 Error。
+- CCS 构建验证兼容 CCS 12 的 `eclipsec.exe` 与 CCS 20/21 的 `ccs-serverc.exe` 命令行入口。
+
 ## 0.2.1 - 2026-07-25
 
 ### 修复

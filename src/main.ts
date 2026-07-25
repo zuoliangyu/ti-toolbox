@@ -168,7 +168,7 @@ app.innerHTML = `
                   <option value="in-place">原工程直接构建（更新 Debug/SysConfig）</option>
                 </select>
               </label>
-              <p><strong class="build-recommendation">推荐先验证</strong>；已有失败结果时需修复后再转换。</p>
+              <p><strong class="build-recommendation">CCS → Keil 必须通过严格验证</strong>；Keil → CCS 可按需验证。</p>
             </div>
             <div class="inspection empty" id="inspection">请先选择工程，工具会自动识别转换方向。</div>
           </section>
@@ -202,7 +202,7 @@ app.innerHTML = `
               <small class="field-hint">可选择 TexasInstruments Pack 目录、.pack 或 .pdsc 文件。</small>
             </label>
             <label class="conversion-only-field">
-              <span>CCS 安装目录（可选）</span>
+              <span>CCS 安装目录（CCS → Keil 必需）</span>
               <div class="path-control"><input id="ccs-path" readonly placeholder="例如 D:\\ti\\ccs2100\\ccs\\theia" /><button id="pick-ccs">浏览</button></div>
             </label>
             <label>
@@ -236,7 +236,7 @@ app.innerHTML = `
           <div class="status muted" id="status" role="status" aria-live="polite">
             <strong>尚未选择工程</strong><span>完成三项配置后即可转换。</span>
           </div>
-          <div class="safety-note"><span>✓ 构建验证可选</span><span>✓ 不覆盖目标文件</span></div>
+          <div class="safety-note"><span>✓ CCS → Keil 严格验证前置</span><span>✓ 不覆盖目标文件</span></div>
         </div>
         <button class="primary" id="convert" disabled><strong>开始转换</strong><small id="convert-caption">请先完成资源、工程和输出配置</small></button>
       </section>
@@ -573,7 +573,11 @@ async function detectEnvironment(): Promise<void> {
     markStep("resource", ready ? "ready" : "error");
     showStatus(
       ready ? "开发环境已就绪" : "开发环境仍缺少必需资源",
-      ready ? "可执行构建验证，也可以直接设置输出目录。" : "请根据红色提示补充 SDK 或 Pack。",
+      ready
+        ? inspection.kind === "ccs"
+          ? "请先执行 CCS 严格构建验证，通过后才能转换。"
+          : "可以设置输出目录并按需执行源工程构建验证。"
+        : "请根据红色提示补充必需的 SDK、Pack 或 CCS。",
       !ready,
     );
   } catch (error) {
@@ -624,7 +628,7 @@ function renderEnvironment(found: EnvironmentDiscovery): void {
   const lines = [
     `SDK：${found.sdkVersion ? `${found.sdkVersion} · ${found.sdkPath}` : "未找到（必需）"}`,
     `Pack：${pack}`,
-    `CCS：${found.ccsExecutable ?? "未找到（仅影响 CCS 构建验证）"}`,
+    `CCS：${found.ccsExecutable ?? (inspection?.kind === "ccs" ? "未找到（严格构建验证必需）" : "未找到（仅影响 CCS 目标构建验证）")}`,
     `Keil：${found.keilExecutable ?? "未找到（仅影响 Keil 构建验证）"}`,
     `SysConfig：${found.sysconfigExecutable ?? "未找到（已有生成文件仍可转换）"}`,
     ...found.warnings.map((warning) => `提示：${warning}`),
@@ -743,7 +747,15 @@ async function validateSourceProject(): Promise<void> {
     conversionProjectPath = report.validatedProjectPath ?? projectInput.value;
     sourceCleanupPath = report.cleanupPath;
     markStep("project", report.success ? "ready" : "error");
-    showStatus(report.summary, report.success ? "源工程验证通过，可以开始转换。" : "源工程本身未通过严格验证，请先修复日志中的问题。", !report.success);
+    showStatus(
+      report.summary,
+      report.success
+        ? "源工程验证通过，可以开始转换。"
+        : inspection.kind === "ccs"
+          ? "普通编译可能没有 Error；严格验证会保留未使用 section，从而暴露转换后仍会参与链接的问题。"
+          : "源工程构建失败，请先修复日志中的问题。",
+      !report.success,
+    );
   } catch (error) {
     sourceValidatedPath = "";
     sourceValidationFailed = false;
@@ -758,7 +770,11 @@ async function validateSourceProject(): Promise<void> {
 
 async function convertProject(): Promise<void> {
   if (!environmentReady() || !inspection || sourceValidationFailed || !outputInput.value) return;
-  if (sourceValidatedPath !== projectInput.value && !window.confirm("源工程尚未通过真实工具链构建验证，转换结果可能保留原工程中的编译或链接错误。是否仍要继续转换？")) return;
+  if (inspection.kind === "ccs" && sourceValidatedPath !== projectInput.value) {
+    showStatus("转换前必须通过 CCS 严格构建验证", "普通编译可能不会报告未使用 section 中的 Error；请先执行严格构建验证。", true);
+    return;
+  }
+  if (inspection.kind === "keil" && sourceValidatedPath !== projectInput.value && !window.confirm("源工程尚未通过真实工具链构建验证，转换结果可能保留原工程中的编译或链接错误。是否仍要继续转换？")) return;
   setBusy(true, `正在生成 ${kindLabel(inspection.targetKind)} 工程`, "复制源码并生成目标工程配置…");
   try {
     const report = await invoke<ConversionReport>("convert_project", {
@@ -766,6 +782,7 @@ async function convertProject(): Promise<void> {
         projectPath: conversionProjectPath || projectInput.value,
         sdkPath: sdkInput.value,
         packPath: packInput.value,
+        sysconfigPath: sysconfigInput.value,
         outputPath: outputInput.value,
       },
     });
@@ -945,7 +962,9 @@ function updateActionState(): void {
     !inspection && "源工程",
     inspection && !environment?.sdkPath && "MSPM0 SDK",
     inspection?.kind === "ccs" && !environment?.packPath && "CMSIS Pack",
-    sourceValidationFailed && "修复构建错误",
+    inspection?.kind === "ccs" && !environment?.ccsExecutable && "CCS（严格验证必需）",
+    inspection?.kind === "ccs" && environment?.ccsExecutable && sourceValidatedPath !== projectInput.value && !sourceValidationFailed && "CCS 严格构建验证",
+    sourceValidationFailed && (inspection?.kind === "ccs" ? "修复严格构建 Error" : "修复构建错误"),
     !outputInput.value && "输出目录",
   ].filter(Boolean);
   convertButton.disabled = missing.length > 0;
@@ -961,7 +980,7 @@ function keilSetupReady(found = setupEnvironment): boolean {
 }
 
 function environmentReady(found = environment): boolean {
-  return Boolean(found?.sdkPath && (found.projectKind !== "ccs" || found.packPath));
+  return Boolean(found?.sdkPath && (found.projectKind !== "ccs" || (found.packPath && found.ccsExecutable)));
 }
 
 function sourceToolAvailable(): boolean {

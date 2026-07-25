@@ -25,7 +25,7 @@ TI工具箱是一款面向 MSPM0 开发者的 Windows 桌面工具，可在 CCS 
 
 1. 打开左侧的“工程转换”，选择 CCS 或 Keil 工程目录。
 2. 点击“解析工程”，确认自动检测到的 SDK、Pack、CCS、Keil 和 SysConfig 路径。
-3. 建议先执行“构建验证”，确认源工程本身可以正常编译。
+3. CCS → Keil 必须先通过“严格构建验证”；Keil → CCS 可按需验证源工程。
 4. 选择一个不存在或内容为空的输出目录，然后开始转换。
 5. 如果已安装目标 IDE，工具会在转换完成后继续验证生成的工程。
 
@@ -35,12 +35,14 @@ TI工具箱是一款面向 MSPM0 开发者的 Windows 桌面工具，可在 CCS 
 
 | 转换方向 | 转换必需 | 构建验证需要 |
 | --- | --- | --- |
-| CCS → Keil | [MSPM0 SDK](https://www.ti.com.cn/tool/cn/MSPM0-SDK)、支持目标芯片的 [MSPM0 CMSIS Pack](https://www.keil.arm.com/packs/mspm0g1x0x_g3x0x_dfp-texasinstruments/versions/) | 源工程验证需要 [CCS](https://www.ti.com/tool/CCSTUDIO)，目标工程验证需要 Keil MDK |
+| CCS → Keil | [MSPM0 SDK](https://www.ti.com.cn/tool/cn/MSPM0-SDK)、支持目标芯片的 [MSPM0 CMSIS Pack](https://www.keil.arm.com/packs/mspm0g1x0x_g3x0x_dfp-texasinstruments/versions/)、用于严格源工程验证的 [CCS](https://www.ti.com/tool/CCSTUDIO) | 目标工程验证需要 Keil MDK |
 | Keil → CCS | [MSPM0 SDK](https://www.ti.com.cn/tool/cn/MSPM0-SDK) | 源工程验证需要 Keil MDK，目标工程验证需要 [CCS](https://www.ti.com/tool/CCSTUDIO) |
 
 工程包含 `.syscfg` 时，还需要与原工程一致版本的 [SysConfig](https://www.ti.com/tool/SYSCONFIG)。例如原工程使用 SysConfig `1.26.2` 生成配置，转换和后续开发也应使用 `1.26.2`，否则生成文件、外设配置或构建结果可能不一致。
 
 CCS → Keil 时，如果工程使用了 SysConfig，请先在 CCS 中构建一次，确保工程内存在 `ti_msp_dl_config.c` 和 `ti_msp_dl_config.h`。缺少这些生成文件时，工具会停止转换并给出处理提示。
+
+转换后的 Keil 工程会在构建前通过所选 SysConfig 的绝对路径调用 `sysconfig_cli.bat`，根据 `.syscfg` 自动更新 `ti_msp_dl_config.c` 和 `ti_msp_dl_config.h`；SDK、SysConfig 或工程目录包含空格时也可正常使用。若移动或更换 SDK、SysConfig，请重新转换工程以更新构建命令中的路径。
 
 ## 配置 Keil TI SysConfig
 
@@ -56,9 +58,10 @@ CCS → Keil 时，如果工程使用了 SysConfig，请先在 CCS 中构建一�
 
 ## 构建验证
 
-- CCS 验证默认复制工程到临时目录，再执行 Clean、Full Build 和严格链接，不修改源工程。
+- CCS → Keil 转换前必须通过严格构建验证。工具默认复制工程到临时目录，先执行普通 Clean、Full Build，再在链接时保留未使用 section；因此普通编译可能没有 Error，严格验证仍可能发现未定义符号等问题。
+- CCS 构建验证支持 CCS 12 的 `eclipsec.exe` 和 CCS 20/21 的 `ccs-serverc.exe` 命令行入口。
 - Keil 验证会调用 `UV4.exe` 构建工程，并根据构建日志判断结果。
-- 未安装源 IDE 时仍可在确认风险后执行转换，但无法验证源工程是否本身存在编译或链接错误。
+- Keil → CCS 未安装 Keil 时仍可在确认风险后转换；CCS → Keil 未安装 CCS 或严格验证失败时不能转换。
 
 ## 当前支持范围
 

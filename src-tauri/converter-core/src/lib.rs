@@ -54,6 +54,7 @@ pub struct ConversionRequest {
     pub project_path: String,
     pub sdk_path: String,
     pub pack_path: String,
+    pub sysconfig_path: String,
     pub output_path: String,
 }
 
@@ -218,7 +219,7 @@ pub fn discover_environment(request: &EnvironmentRequest) -> Result<EnvironmentD
     let ccs = discover_ccs(&request.ccs_path, request.search_depth);
     if ccs.is_none() {
         warnings.push(if inspection.kind == ProjectKind::Ccs {
-            "未找到 CCS；仍可转换，但不能执行源工程构建验证".into()
+            "未找到 CCS；CCS → Keil 转换前必须通过严格构建验证".into()
         } else {
             "未找到 CCS；仍可生成目标工程，但不能执行目标构建验证".into()
         });
@@ -951,7 +952,7 @@ fn validate_ccs_build(
             &server,
             &metadata,
             &workspace,
-            "com.ti.ccs.apps.importProject",
+            "importProject",
             &import_arguments,
             progress,
         )?;
@@ -964,7 +965,7 @@ fn validate_ccs_build(
             &server,
             &metadata,
             &workspace,
-            "com.ti.ccs.apps.buildProject",
+            "buildProject",
             &[
                 "-ccs.projects",
                 &inspection.name,
@@ -979,7 +980,7 @@ fn validate_ccs_build(
             &server,
             &metadata,
             &workspace,
-            "com.ti.ccs.apps.buildProject",
+            "buildProject",
             &[
                 "-ccs.projects",
                 &inspection.name,
@@ -1010,23 +1011,23 @@ fn validate_ccs_build(
         };
         let build_dir = find_ccs_build_dir(&built_project, 4)?
             .ok_or("CCS 构建成功，但未找到生成的 makefile/ccsObjs.opt")?;
-        progress("\n===== CCS 严格链接（保留未使用 section）=====\n");
+        progress("\n===== CCS 严格编译验证（链接时保留未使用 section）=====\n");
         let strict = run_strict_ccs_link(&gmake, &build_dir, &temp, progress)?;
         let CommandResult {
             status,
             log: strict_log,
         } = strict;
-        log.push_str("\n\n===== CCS 严格链接（保留未使用 section）=====\n");
+        log.push_str("\n\n===== CCS 严格编译验证（链接时保留未使用 section）=====\n");
         log.push_str(&strict_log);
         let success = status.success();
         Ok(BuildValidationReport {
             success,
             summary: if success {
-                "CCS Clean + Full Build 与严格链接均通过".into()
+                "CCS Clean + Full Build 与严格编译验证均通过".into()
             } else if strict_log.contains("unresolved symbols remain") {
-                "CCS 普通构建通过，但严格链接发现未定义符号".into()
+                "CCS 普通编译通过；严格编译 Error：保留未使用 section 后发现未定义符号".into()
             } else {
-                "CCS 普通构建通过，但严格链接失败".into()
+                "CCS 普通编译通过；Error 来自严格编译验证（普通编译可能不报错）".into()
             },
             log,
             log_path: None,
@@ -1053,15 +1054,29 @@ fn run_ccs(
     arguments: &[&str],
     progress: &mut dyn FnMut(&str),
 ) -> Result<CommandResult, String> {
+    let application = ccs_application(server, application);
     let mut command = Command::new(server);
     command
         .args(["-nosplash", "-data"])
         .arg(metadata)
-        .args(["-application", application, "-ccs.launcher", "ti-toolbox"])
+        .args(["-application", &application, "-ccs.launcher", "ti-toolbox"])
         .arg("-ccs.defaultImportDestination")
         .arg(workspace)
         .args(arguments);
     run_streaming_command(&mut command, progress).map_err(|error| format!("无法启动 CCS：{error}"))
+}
+
+fn ccs_application(server: &Path, application: &str) -> String {
+    let namespace = if server
+        .file_name()
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| value.eq_ignore_ascii_case("eclipsec.exe"))
+    {
+        "com.ti.ccstudio.apps"
+    } else {
+        "com.ti.ccs.apps"
+    };
+    format!("{namespace}.{application}")
 }
 
 fn run_strict_ccs_link(
@@ -1209,30 +1224,35 @@ fn locate_ccs_server(selected: &Path, search_depth: u8) -> Result<PathBuf, Strin
     locate_tool(
         selected,
         "CCS",
-        "ccs-serverc.exe",
-        &["../eclipse/ccs-serverc.exe"],
+        &["ccs-serverc.exe", "eclipsec.exe"],
+        &["../eclipse/ccs-serverc.exe", "../eclipse/eclipsec.exe"],
         search_depth,
     )
 }
 
 fn locate_uv4(selected: &Path, search_depth: u8) -> Result<PathBuf, String> {
-    locate_tool(selected, "Keil", "UV4.exe", &[], search_depth)
+    locate_tool(selected, "Keil", &["UV4.exe"], &[], search_depth)
 }
 
 fn locate_tool(
     selected: &Path,
     name: &str,
-    file_name: &str,
+    file_names: &[&str],
     special_candidates: &[&str],
     search_depth: u8,
 ) -> Result<PathBuf, String> {
+    let expected = file_names.join(" 或 ");
     if selected.is_file() {
         return selected
             .file_name()
             .and_then(|value| value.to_str())
-            .is_some_and(|value| value.eq_ignore_ascii_case(file_name))
+            .is_some_and(|value| {
+                file_names
+                    .iter()
+                    .any(|name| value.eq_ignore_ascii_case(name))
+            })
             .then(|| selected.to_path_buf())
-            .ok_or_else(|| format!("{name} 路径无效：请选择 {file_name} 或其上级目录"));
+            .ok_or_else(|| format!("{name} 路径无效：请选择 {expected} 或其上级目录"));
     }
     if !selected.is_dir() {
         return Err(format!("{name} 路径不存在：{}", selected.display()));
@@ -1243,15 +1263,19 @@ fn locate_tool(
             return Ok(path);
         }
     }
-    find_tool_bounded(selected, file_name, search_depth)?.ok_or_else(|| {
+    find_tool_bounded(selected, file_names, search_depth)?.ok_or_else(|| {
         format!(
-            "{name} 路径无效：在 {} 向下 {search_depth} 级未找到 {file_name}",
+            "{name} 路径无效：在 {} 向下 {search_depth} 级未找到 {expected}",
             selected.display()
         )
     })
 }
 
-fn find_tool_bounded(root: &Path, file_name: &str, depth: u8) -> Result<Option<PathBuf>, String> {
+fn find_tool_bounded(
+    root: &Path,
+    file_names: &[&str],
+    depth: u8,
+) -> Result<Option<PathBuf>, String> {
     let mut directories = vec![root.to_path_buf()];
     for level in 0..=depth {
         directories.sort();
@@ -1271,10 +1295,11 @@ fn find_tool_bounded(root: &Path, file_name: &str, depth: u8) -> Result<Option<P
                     continue;
                 };
                 if file_type.is_file()
-                    && entry
-                        .file_name()
-                        .to_str()
-                        .is_some_and(|value| value.eq_ignore_ascii_case(file_name))
+                    && entry.file_name().to_str().is_some_and(|value| {
+                        file_names
+                            .iter()
+                            .any(|name| value.eq_ignore_ascii_case(name))
+                    })
                 {
                     return Ok(Some(entry.path()));
                 }
@@ -1427,6 +1452,7 @@ pub fn convert_project(request: &ConversionRequest) -> Result<ConversionReport, 
                 &inspection,
                 resources.as_ref().unwrap(),
                 sdk_path,
+                Path::new(&request.sysconfig_path),
                 &template_root,
                 &staging,
                 &copied,
@@ -1708,6 +1734,7 @@ fn generate_keil(
     inspection: &ProjectInspection,
     resources: &ResourceInfo,
     sdk_path: &Path,
+    sysconfig_path: &Path,
     template_root: &Path,
     output: &Path,
     copied: &[CopiedFile],
@@ -1780,14 +1807,21 @@ fn generate_keil(
     replace_keil_groups(&mut xml, copied, startup_name)?;
 
     let mut warnings = Vec::new();
-    if copied.iter().any(|file| file.file_type == "syscfg") {
-        if let Some(before_make) = find_element_mut(&mut xml, "RunUserProg1") {
-            set_text(before_make, "0");
+    if let Some(syscfg) = copied.iter().find(|file| file.file_type == "syscfg") {
+        if sysconfig_path.join("sysconfig_cli.bat").is_file() {
+            configure_keil_sysconfig_build(
+                &mut xml,
+                sdk_path,
+                sysconfig_path,
+                Path::new(&syscfg.relative),
+            )?;
+        } else {
+            set_element_text(&mut xml, "RunUserProg1", "0")?;
+            warnings.push(
+                "已保留 SysConfig 及生成文件，但未找到 sysconfig_cli.bat；修改 .syscfg 后需手动重新生成"
+                    .into(),
+            );
         }
-        warnings.push(
-            "已保留 SysConfig 及生成文件，但关闭了 SDK 模板中绑定本机路径的预编译脚本；修改 .syscfg 后需在本机重新生成"
-                .into(),
-        );
     }
     let project_file = format!("{project_name}.uvprojx");
     write_xml(&xml, &output.join(&project_file))?;
@@ -1795,6 +1829,30 @@ fn generate_keil(
         vec![project_file, startup_name.into(), scatter_name.into()],
         warnings,
     ))
+}
+
+fn configure_keil_sysconfig_build(
+    xml: &mut Element,
+    sdk_path: &Path,
+    sysconfig_path: &Path,
+    syscfg_relative: &Path,
+) -> Result<(), String> {
+    let cli = sysconfig_path
+        .join("sysconfig_cli.bat")
+        .canonicalize()
+        .map_err(|error| format!("无法定位 sysconfig_cli.bat：{error}"))?;
+    let product = sdk_path
+        .join(".metadata/product.json")
+        .canonicalize()
+        .map_err(|error| format!("无法定位 SDK product.json：{error}"))?;
+    let syscfg = keil_windows_path(syscfg_relative);
+    let command = format!(
+        "cmd.exe /D /C \"\"{}\" -o \"$Psrc\\generated\" -s \"{}\" --compiler keil \"$P{syscfg}\"\"",
+        keil_windows_path(&cli),
+        keil_windows_path(&product),
+    );
+    set_element_text(xml, "RunUserProg1", "1")?;
+    set_element_text(xml, "UserProg1Name", &command)
 }
 
 fn keil_windows_path(path: &Path) -> String {
@@ -2923,6 +2981,32 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
     }
 
     #[test]
+    fn configures_keil_sysconfig_before_make_with_quoted_paths() {
+        let root = temp_dir("keil-sysconfig-build");
+        let sdk = root.join("MSPM0 SDK");
+        let sysconfig = root.join("TI Tools/sysconfig_1.28.0");
+        fs::create_dir_all(sdk.join(".metadata")).unwrap();
+        fs::create_dir_all(&sysconfig).unwrap();
+        fs::write(sdk.join(".metadata/product.json"), "{}").unwrap();
+        fs::write(sysconfig.join("sysconfig_cli.bat"), "@echo off").unwrap();
+        let mut xml = Element::parse(
+            b"<Project><RunUserProg1>0</RunUserProg1><UserProg1Name /></Project>".as_slice(),
+        )
+        .unwrap();
+
+        configure_keil_sysconfig_build(&mut xml, &sdk, &sysconfig, Path::new("src/empty.syscfg"))
+            .unwrap();
+
+        assert_eq!(element_text(&xml, "RunUserProg1").as_deref(), Some("1"));
+        let command = element_text(&xml, "UserProg1Name").unwrap();
+        assert!(command.starts_with("cmd.exe /D /C \"\""));
+        assert!(command.contains("sysconfig_cli.bat\" -o \"$Psrc\\generated\""));
+        assert!(command.contains(".metadata\\product.json\" --compiler keil"));
+        assert!(command.ends_with("\"$Psrc\\empty.syscfg\"\""));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn inspects_a_ccs_project_for_conversion() {
         let root = temp_dir("inspect-ccs");
         fs::write(
@@ -3046,6 +3130,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
                 .join("data/TexasInstruments.MSPM0G1X0X_G3X0X_DFP.1.3.1.pack")
                 .to_string_lossy()
                 .into_owned(),
+            sysconfig_path: String::new(),
             output_path: output.to_string_lossy().into_owned(),
         })
         .unwrap();
@@ -3110,6 +3195,9 @@ void SYSCFG_DL_init(void);"#,
             "void SYSCFG_DL_init(void) {}",
         )
         .unwrap();
+        let sysconfig = root.join("TI Tools/sysconfig_1.28.0");
+        fs::create_dir_all(&sysconfig).unwrap();
+        fs::write(sysconfig.join("sysconfig_cli.bat"), "@echo off").unwrap();
 
         let report = convert_project(&ConversionRequest {
             project_path: input.to_string_lossy().into_owned(),
@@ -3121,6 +3209,7 @@ void SYSCFG_DL_init(void);"#,
                 .join("data/TexasInstruments.MSPM0G1X0X_G3X0X_DFP.1.3.1.pack")
                 .to_string_lossy()
                 .into_owned(),
+            sysconfig_path: sysconfig.to_string_lossy().into_owned(),
             output_path: output.to_string_lossy().into_owned(),
         })
         .unwrap();
@@ -3142,6 +3231,10 @@ void SYSCFG_DL_init(void);"#,
         assert!(project_xml.contains("src\\generated"));
         assert!(project_xml.contains("ti_msp_dl_config.h"));
         assert!(project_xml.contains("ti_msp_dl_config.c"));
+        assert!(project_xml.contains("<RunUserProg1>1</RunUserProg1>"));
+        assert!(project_xml.contains("sysconfig_cli.bat&quot; -o &quot;$Psrc\\generated&quot;"));
+        assert!(project_xml.contains(".metadata\\product.json&quot; --compiler keil"));
+        assert!(project_xml.contains("$Psrc\\project.syscfg&quot;&quot;"));
         let generated_header =
             fs::read_to_string(output.join("src/generated/ti_msp_dl_config.h")).unwrap();
         assert!(generated_header.contains("defined(__ARMCC_VERSION)"));
@@ -3162,6 +3255,7 @@ void SYSCFG_DL_init(void);"#,
                 .to_string_lossy()
                 .into_owned(),
             pack_path: String::new(),
+            sysconfig_path: String::new(),
             output_path: output.to_string_lossy().into_owned(),
         })
         .unwrap();
@@ -3212,14 +3306,27 @@ Build Time Elapsed: 00:00:01"#
         let root = temp_dir("toolchains");
         let ccs = root.join("ccs");
         let theia = ccs.join("theia");
+        let ccs12 = root.join("ccs12");
         let keil = root.join("Keil_v5");
         fs::create_dir_all(ccs.join("eclipse")).unwrap();
         fs::create_dir_all(&theia).unwrap();
+        fs::create_dir_all(ccs12.join("ccs/eclipse")).unwrap();
         fs::create_dir_all(keil.join("UV4")).unwrap();
         fs::write(ccs.join("eclipse/ccs-serverc.exe"), "fixture").unwrap();
+        fs::write(ccs12.join("ccs/eclipse/eclipsec.exe"), "fixture").unwrap();
         fs::write(keil.join("UV4/UV4.exe"), "fixture").unwrap();
 
         validate_toolchains(&theia, &keil).unwrap();
+        let legacy = locate_ccs_server(&ccs12, 2).unwrap();
+        assert_eq!(legacy, ccs12.join("ccs/eclipse/eclipsec.exe"));
+        assert_eq!(
+            ccs_application(&legacy, "buildProject"),
+            "com.ti.ccstudio.apps.buildProject"
+        );
+        assert_eq!(
+            ccs_application(&ccs.join("eclipse/ccs-serverc.exe"), "buildProject"),
+            "com.ti.ccs.apps.buildProject"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -3241,7 +3348,7 @@ Build Time Elapsed: 00:00:01"#
     fn reports_an_unreadable_tool_search_root() {
         let root = temp_dir("missing-tool-root");
         let missing = root.join("not-created");
-        assert!(find_tool_bounded(&missing, "UV4.exe", 2).is_err());
+        assert!(find_tool_bounded(&missing, &["UV4.exe"], 2).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 
