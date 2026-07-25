@@ -1787,8 +1787,9 @@ fn generate_keil(
             .to_string_lossy()
             .replace('/', "\\"),
     );
+    let compiler_options = find_element_mut(&mut xml, "Cads").ok_or("Keil 模板缺少 Cads")?;
     set_element_text(
-        &mut xml,
+        compiler_options,
         "IncludePath",
         &include_paths.into_iter().collect::<Vec<_>>().join(";"),
     )?;
@@ -1828,7 +1829,9 @@ fn generate_keil(
                 Path::new(&syscfg.relative),
             )?;
         } else {
-            set_element_text(&mut xml, "RunUserProg1", "0")?;
+            let before_make =
+                find_element_mut(&mut xml, "BeforeMake").ok_or("Keil 模板缺少 BeforeMake")?;
+            set_element_text(before_make, "RunUserProg1", "0")?;
             warnings.push(
                 "已保留 SysConfig 及生成文件，但未找到 sysconfig_cli.bat；修改 .syscfg 后需手动重新生成"
                     .into(),
@@ -1863,8 +1866,9 @@ fn configure_keil_sysconfig_build(
         keil_windows_path(&cli),
         keil_windows_path(&product),
     );
-    set_element_text(xml, "RunUserProg1", "1")?;
-    set_element_text(xml, "UserProg1Name", &command)
+    let before_make = find_element_mut(xml, "BeforeMake").ok_or("Keil 模板缺少 BeforeMake")?;
+    set_element_text(before_make, "RunUserProg1", "1")?;
+    set_element_text(before_make, "UserProg1Name", &command)
 }
 
 fn keil_windows_path(path: &Path) -> String {
@@ -2993,24 +2997,83 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
     }
 
     #[test]
-    fn configures_keil_sysconfig_before_make_with_quoted_paths() {
-        let root = temp_dir("keil-sysconfig-build");
+    fn configures_expanded_keil_template_at_compiler_and_before_make_nodes() {
+        let root = temp_dir("expanded-keil-template");
+        let template = root.join("template/keil");
+        let output = root.join("output");
         let sdk = root.join("MSPM0 SDK");
         let sysconfig = root.join("TI Tools/sysconfig_1.28.0");
+        fs::create_dir_all(&template).unwrap();
+        fs::create_dir_all(&output).unwrap();
         fs::create_dir_all(sdk.join(".metadata")).unwrap();
         fs::create_dir_all(&sysconfig).unwrap();
         fs::write(sdk.join(".metadata/product.json"), "{}").unwrap();
         fs::write(sysconfig.join("sysconfig_cli.bat"), "@echo off").unwrap();
-        let mut xml = Element::parse(
-            b"<Project><RunUserProg1>0</RunUserProg1><UserProg1Name /></Project>".as_slice(),
+        fs::write(template.join("startup_fixture.s"), "").unwrap();
+        fs::write(template.join("fixture.sct"), "").unwrap();
+        fs::write(
+            template.join("fixture.uvprojx"),
+            r#"<Project><Targets><Target><TargetName>fixture</TargetName><OutputName>fixture</OutputName><TargetOption><TargetCommonOption><Device>MSPM0G3507</Device><Vendor>Texas Instruments</Vendor><PackID>old</PackID><IncludePath>common-old</IncludePath><BeforeCompile><RunUserProg1>0</RunUserProg1><UserProg1Name /></BeforeCompile><BeforeMake><RunUserProg1>1</RunUserProg1><UserProg1Name>old command</UserProg1Name></BeforeMake></TargetCommonOption><TargetArmAds><Cads><VariousControls><Define>old</Define><IncludePath>compiler-old</IncludePath></VariousControls></Cads><LDads><ScatterFile>old</ScatterFile></LDads></TargetArmAds></TargetOption><Groups /></Target></Targets></Project>"#,
         )
         .unwrap();
 
-        configure_keil_sysconfig_build(&mut xml, &sdk, &sysconfig, Path::new("src/empty.syscfg"))
-            .unwrap();
+        let (generated, _) = generate_keil(
+            &ProjectInspection {
+                kind: ProjectKind::Ccs,
+                target_kind: ProjectKind::Keil,
+                name: "fixture".into(),
+                device: "MSPM0G3507".into(),
+                files: Vec::new(),
+                include_paths: Vec::new(),
+                defines: Vec::new(),
+                warnings: Vec::new(),
+            },
+            &ResourceInfo {
+                sdk_version: "2.10.00.04".into(),
+                pack_name: "MSPM0G1X0X_G3X0X_DFP".into(),
+                pack_version: "1.3.1".into(),
+                devices: vec!["MSPM0G3507".into()],
+            },
+            &sdk,
+            &sysconfig,
+            &root.join("template"),
+            &output,
+            &[
+                CopiedFile {
+                    relative: "src/empty.syscfg".into(),
+                    group: "SysConfig".into(),
+                    file_type: "syscfg".into(),
+                },
+                CopiedFile {
+                    relative: "src/generated/ti_msp_dl_config.h".into(),
+                    group: "SysConfig".into(),
+                    file_type: "header".into(),
+                },
+            ],
+        )
+        .unwrap();
 
-        assert_eq!(element_text(&xml, "RunUserProg1").as_deref(), Some("1"));
-        let command = element_text(&xml, "UserProg1Name").unwrap();
+        let xml = Element::parse(fs::File::open(output.join(&generated[0])).unwrap()).unwrap();
+        let common = find_element(&xml, "TargetCommonOption").unwrap();
+        let cads = find_element(&xml, "Cads").unwrap();
+        assert_eq!(
+            child_text(common, "IncludePath").as_deref(),
+            Some("common-old")
+        );
+        let compiler_include = element_text(cads, "IncludePath").unwrap();
+        assert!(compiler_include.contains("MSPM0 SDK\\source"));
+        assert!(compiler_include.contains("src/generated"));
+        let before_compile = find_element(common, "BeforeCompile").unwrap();
+        assert_eq!(
+            child_text(before_compile, "RunUserProg1").as_deref(),
+            Some("0")
+        );
+        let before_make = find_element(common, "BeforeMake").unwrap();
+        assert_eq!(
+            child_text(before_make, "RunUserProg1").as_deref(),
+            Some("1")
+        );
+        let command = child_text(before_make, "UserProg1Name").unwrap();
         assert!(command.starts_with("cmd.exe /D /C \"\""));
         assert!(command.contains("sysconfig_cli.bat\" -o \"$Psrc\\generated\""));
         assert!(command.contains(".metadata\\product.json\" --compiler keil"));
