@@ -1005,7 +1005,7 @@ fn validate_ccs_build(
         }
 
         let built_project = if uses_temp_project {
-            workspace.join(&inspection.name)
+            find_imported_ccs_project(&workspace, &metadata, &inspection.name)?
         } else {
             project_root.to_path_buf()
         };
@@ -1351,6 +1351,18 @@ fn find_ccs_build_dir(root: &Path, depth: usize) -> Result<Option<PathBuf>, Stri
     let mut best = None;
     visit(root, depth, &mut best)?;
     Ok(best.map(|(_, path)| path))
+}
+
+fn find_imported_ccs_project(
+    workspace: &Path,
+    metadata: &Path,
+    project_name: &str,
+) -> Result<PathBuf, String> {
+    [workspace, metadata]
+        .into_iter()
+        .map(|root| root.join(project_name))
+        .find(|project| project.join(".project").is_file())
+        .ok_or_else(|| format!("CCS 导入成功，但未找到临时工程：{project_name}"))
 }
 
 fn unique_temp_dir(name: &str) -> PathBuf {
@@ -3286,6 +3298,30 @@ demo.out: $(OBJS) $(GEN_CMDS)
         assert!(patched.contains("ti-toolbox-strict-validation_linkInfo.xml"));
         assert!(!patched.contains("-o \"demo.out\""));
         assert_eq!(artifacts.len(), 3);
+    }
+
+    #[test]
+    fn finds_imported_ccs_project_in_new_and_ccs12_workspaces() {
+        let root = temp_dir("ccs-workspaces");
+        let workspace = root.join("workspace");
+        let metadata = root.join("metadata");
+        let new_project = workspace.join("new-project");
+        let ccs12_project = metadata.join("ccs12-project");
+        fs::create_dir_all(&new_project).unwrap();
+        fs::create_dir_all(&ccs12_project).unwrap();
+        fs::write(new_project.join(".project"), "").unwrap();
+        fs::write(ccs12_project.join(".project"), "").unwrap();
+
+        assert_eq!(
+            find_imported_ccs_project(&workspace, &metadata, "new-project").unwrap(),
+            new_project
+        );
+        assert_eq!(
+            find_imported_ccs_project(&workspace, &metadata, "ccs12-project").unwrap(),
+            ccs12_project
+        );
+
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
