@@ -23,7 +23,7 @@ TI工具箱是一款面向 MSPM0 开发者的 Windows 桌面工具，可在 CCS 
 
 ## 快速开始
 
-1. 打开左侧的“工程转换”，选择 CCS 或 Keil 工程目录。
+1. 打开顶部的“工程互转”，选择 CCS 或 Keil 工程目录。
 2. 点击“解析工程”，确认自动检测到的 SDK、Pack、CCS、Keil 和 SysConfig 路径。
 3. CCS → Keil 必须先通过“严格构建验证”；Keil → CCS 可按需验证源工程。
 4. 选择一个不存在或内容为空的输出目录，然后开始转换。
@@ -48,7 +48,7 @@ CCS → Keil 时，如果工程使用了 SysConfig，请先在 CCS 中构建一�
 
 此功能不需要先选择工程，但需要 MSPM0 SDK、Keil MDK 和带图形界面的 SysConfig：
 
-1. 打开左侧的“Keil TI 环境配置”。
+1. 打开顶部的“一键配置环境”。
 2. 确认工具自动检测到的 SDK、Keil 和 SysConfig 路径，未识别时可手动选择。
 3. 点击“一键配置 Keil TI 环境”，确认后等待配置完成。
 

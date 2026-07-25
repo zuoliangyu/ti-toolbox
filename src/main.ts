@@ -1,13 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getVersion } from "@tauri-apps/api/app";
 import { open } from "@tauri-apps/plugin-dialog";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check } from "@tauri-apps/plugin-updater";
 import "./styles.css";
 
 type ProjectKind = "ccs" | "keil";
-type AppMode = "convert" | "setup" | "settings";
-type ColorTheme = "ti-red" | "tech-blue" | "teal" | "violet";
+type AppMode = "convert" | "setup";
 
 interface EnvironmentDiscovery {
   projectKind: ProjectKind;
@@ -91,18 +91,15 @@ app.innerHTML = `
     <aside class="app-sidebar">
       <div class="brand">
         <img src="${appIcon}" alt="" />
-        <div><strong>TI工具箱</strong><span>v0.2.0</span></div>
+        <div><strong>TI工具箱</strong><span id="app-version"></span></div>
       </div>
 
       <nav class="mode-tabs" aria-label="功能切换">
         <button id="mode-convert" data-mode="convert" aria-pressed="true">
-          <b aria-hidden="true">↔</b><span><strong>工程转换</strong><small>CCS ↔ Keil</small></span>
+          <span><strong>工程互转</strong><small>CCS ↔ Keil</small></span>
         </button>
         <button id="mode-setup" data-mode="setup" aria-pressed="false">
-          <b aria-hidden="true">⌁</b><span><strong>环境配置</strong><small>无需选择工程</small></span>
-        </button>
-        <button id="mode-settings" data-mode="settings" aria-pressed="false">
-          <b aria-hidden="true">◉</b><span><strong>界面设置</strong><small>MD3 配色预设</small></span>
+          <span><strong>一键配置环境</strong><small>Keil TI 工具链</small></span>
         </button>
       </nav>
 
@@ -129,7 +126,7 @@ app.innerHTML = `
 
     <header class="workspace-header">
       <div>
-        <h1 id="hero-title">工程转换</h1>
+        <h1 id="hero-title">CCS ↔ Keil 工程互转</h1>
       </div>
       <div class="direction-box">
         <small id="hero-side-label">当前方向</small>
@@ -138,6 +135,10 @@ app.innerHTML = `
     </header>
 
     <main class="workspace-content">
+      <div class="segmented conversion-only" aria-label="转换方向">
+        <button type="button" id="direction-ccs">CCS → Keil</button>
+        <button type="button" id="direction-keil">Keil → CCS</button>
+      </div>
       <nav class="progress conversion-only" aria-label="转换步骤">
         <div id="project-progress" data-state="idle"><b>1</b><span><strong>源工程</strong></span></div>
         <i></i>
@@ -251,33 +252,16 @@ app.innerHTML = `
         <button class="primary" id="configure-sysconfig" disabled><strong>一键配置 Keil TI 环境</strong><small>更新 SDK 配置并写入 Keil Tools 菜单</small></button>
       </section>
 
-      <section class="settings-panel settings-only" aria-labelledby="theme-settings-title">
-        <header class="settings-heading">
-          <div><h2 id="theme-settings-title">全局配色</h2><p>选择后立即生效并自动保存。</p></div>
-        </header>
-        <div class="theme-options" role="radiogroup" aria-label="MD3 配色预设">
-          <button type="button" data-color-theme="ti-red" role="radio" aria-checked="false">
-            <span class="theme-preview theme-red"><i></i><i></i><i></i></span>
-            <strong>TI 红</strong>
-          </button>
-          <button type="button" data-color-theme="tech-blue" role="radio" aria-checked="false">
-            <span class="theme-preview theme-blue"><i></i><i></i><i></i></span>
-            <strong>科技蓝</strong>
-          </button>
-          <button type="button" data-color-theme="teal" role="radio" aria-checked="false">
-            <span class="theme-preview theme-teal"><i></i><i></i><i></i></span>
-            <strong>青绿色</strong>
-          </button>
-          <button type="button" data-color-theme="violet" role="radio" aria-checked="false">
-            <span class="theme-preview theme-violet"><i></i><i></i><i></i></span>
-            <strong>紫色</strong>
-          </button>
-        </div>
-        <div class="settings-status muted" id="settings-status" role="status" aria-live="polite">
-          <strong>当前配色：TI 红</strong><span>设置已保存在本机。</span>
-        </div>
-      </section>
     </main>
+
+    <section class="terminal-panel" aria-label="运行日志">
+      <header>
+        <div><span class="log-dot"></span><strong id="log-title">转换与构建日志</strong></div>
+        <button type="button" id="clear-log">清空</button>
+      </header>
+      <pre id="terminal-log" aria-live="polite">READY  等待操作</pre>
+      <footer><span><i></i><b id="terminal-state">就绪</b></span><span id="terminal-context">CCS ↔ Keil</span><span>本机操作</span></footer>
+    </section>
 
     </section>
   </div>
@@ -305,9 +289,6 @@ const packDownloadButton = element<HTMLButtonElement>("pack-download");
 const setupStatusView = element<HTMLElement>("setup-status");
 const modeConvertButton = element<HTMLButtonElement>("mode-convert");
 const modeSetupButton = element<HTMLButtonElement>("mode-setup");
-const modeSettingsButton = element<HTMLButtonElement>("mode-settings");
-const settingsStatusView = element<HTMLElement>("settings-status");
-const colorThemeButtons = [...document.querySelectorAll<HTMLButtonElement>("[data-color-theme]")];
 const heroTitle = element<HTMLElement>("hero-title");
 const heroSideLabel = element<HTMLElement>("hero-side-label");
 const resourceTitle = element<HTMLElement>("resource-title");
@@ -315,14 +296,16 @@ const packLabel = element<HTMLElement>("pack-label");
 const keilLabel = element<HTMLElement>("keil-label");
 const sysconfigLabel = element<HTMLElement>("sysconfig-label");
 const aboutDialog = element<HTMLDialogElement>("about-dialog");
+const terminalLog = element<HTMLPreElement>("terminal-log");
+const terminalState = element<HTMLElement>("terminal-state");
+const terminalContext = element<HTMLElement>("terminal-context");
+const logTitle = element<HTMLElement>("log-title");
 
 let environment: EnvironmentDiscovery | null = null;
 let setupEnvironment: KeilEnvironmentDiscovery | null = null;
 let inspection: ProjectInspection | null = null;
 const savedMode = setting("mode", "convert");
-let appMode: AppMode = savedMode === "setup" || savedMode === "settings" ? savedMode : "convert";
-const savedColorTheme = setting("colorTheme", "ti-red");
-let colorTheme: ColorTheme = isColorTheme(savedColorTheme) ? savedColorTheme : "ti-red";
+let appMode: AppMode = savedMode === "setup" ? "setup" : "convert";
 let sourceValidatedPath = "";
 let sourceValidationFailed = false;
 let conversionProjectPath = "";
@@ -336,7 +319,15 @@ ccsInput.value = setting("ccsPath");
 keilInput.value = setting("keilPath");
 sysconfigInput.value = setting("sysconfigPath");
 toolSearchDepth.value = setting("toolSearchDepth", "2");
-applyColorTheme(colorTheme);
+
+void getVersion()
+  .then((version) => {
+    element("app-version").textContent = `v${version}`;
+    element("about-title").textContent = `关于 TI工具箱 v${version}`;
+  })
+  .catch(() => {
+    element("app-version").textContent = "";
+  });
 
 void listen<[string, string]>("build-log", ({ payload: [operationId, chunk] }) => {
   if (operationId !== activeBuildOperation || !liveLogView) return;
@@ -346,11 +337,11 @@ void listen<[string, string]>("build-log", ({ payload: [operationId, chunk] }) =
 
 modeConvertButton.addEventListener("click", () => setMode("convert"));
 modeSetupButton.addEventListener("click", () => setMode("setup"));
-modeSettingsButton.addEventListener("click", () => setMode("settings"));
-colorThemeButtons.forEach((button) => button.addEventListener("click", () => {
-  const theme = button.dataset.colorTheme;
-  if (isColorTheme(theme)) applyColorTheme(theme);
-}));
+element("direction-ccs").addEventListener("click", () => element<HTMLButtonElement>("pick-project").click());
+element("direction-keil").addEventListener("click", () => element<HTMLButtonElement>("pick-project").click());
+element("clear-log").addEventListener("click", () => {
+  terminalLog.textContent = "";
+});
 element("check-update").addEventListener("click", () => void checkForUpdates(true));
 element("show-about").addEventListener("click", () => aboutDialog.showModal());
 element("author-bilibili").addEventListener("click", () => void openExternalLink("https://space.bilibili.com/27619688"));
@@ -500,15 +491,10 @@ async function setMode(mode: AppMode): Promise<void> {
   document.body.dataset.mode = mode;
   modeConvertButton.setAttribute("aria-pressed", String(mode === "convert"));
   modeSetupButton.setAttribute("aria-pressed", String(mode === "setup"));
-  modeSettingsButton.setAttribute("aria-pressed", String(mode === "settings"));
-  if (mode === "settings") {
-    heroTitle.textContent = "界面设置";
-    heroSideLabel.textContent = "当前配色";
-    directionView.textContent = colorThemeLabel(colorTheme);
-    directionView.classList.add("ready");
-    showSettingsStatus(`当前配色：${colorThemeLabel(colorTheme)}`, "设置已保存在本机。");
-  } else if (mode === "setup") {
-    heroTitle.textContent = "Keil TI 环境配置";
+  logTitle.textContent = mode === "setup" ? "环境配置日志" : "转换与构建日志";
+  terminalContext.textContent = mode === "setup" ? "Keil Tools" : "CCS ↔ Keil";
+  if (mode === "setup") {
+    heroTitle.textContent = "一键配置 Keil TI 环境";
     heroSideLabel.textContent = "当前功能";
     directionView.textContent = "Keil TI 环境配置";
     directionView.classList.add("ready");
@@ -520,7 +506,7 @@ async function setMode(mode: AppMode): Promise<void> {
     if (setupEnvironment) renderKeilEnvironment(setupEnvironment);
     else await detectKeilEnvironment();
   } else {
-    heroTitle.textContent = "工程转换";
+    heroTitle.textContent = "CCS ↔ Keil 工程互转";
     heroSideLabel.textContent = "当前方向";
     directionView.textContent = inspection
       ? `${kindLabel(inspection.kind)} → ${kindLabel(inspection.targetKind)}`
@@ -715,6 +701,8 @@ async function inspectProject(): Promise<void> {
   try {
     inspection = await invoke<ProjectInspection>("inspect_project", { projectPath: projectInput.value });
     renderInspection(inspection);
+    element("direction-ccs").classList.toggle("active", inspection.kind === "ccs");
+    element("direction-keil").classList.toggle("active", inspection.kind === "keil");
     directionView.textContent = `${kindLabel(inspection.kind)} → ${kindLabel(inspection.targetKind)}`;
     directionView.classList.add("ready");
     markStep("project", "ready");
@@ -795,6 +783,7 @@ async function convertProject(): Promise<void> {
         textBlock("code", report.outputPath),
         ...(report.warnings.length ? [textBlock("small", report.warnings.join("；"))] : []),
       );
+      appendLog(`DONE   ${kindLabel(report.sourceKind)} → ${kindLabel(report.targetKind)} 转换完成，未执行目标构建验证`);
       markStep("output", "complete");
       await discardSourceValidation();
       return;
@@ -810,6 +799,7 @@ async function convertProject(): Promise<void> {
         textBlock("span", errorMessage(error)),
         textBlock("code", report.outputPath),
       );
+      appendLog(`ERROR  转换完成，但无法启动 ${kindLabel(report.targetKind)} 构建验证 · ${errorMessage(error)}`);
       markStep("output", "error");
       await discardSourceValidation();
       return;
@@ -821,6 +811,7 @@ async function convertProject(): Promise<void> {
       textBlock("code", report.outputPath),
       ...(report.warnings.length ? [textBlock("small", report.warnings.join("；"))] : []),
     );
+    appendLog(`${validation.success ? "DONE " : "ERROR"}  ${validation.summary}`);
     renderBuildReport(statusView, validation);
     markStep("output", validation.success ? "complete" : "error");
     if (validation.cleanupPath) await cleanupValidationCopy(validation.cleanupPath);
@@ -880,12 +871,9 @@ function renderBuildReport(container: HTMLElement, report: BuildValidationReport
 async function runBuildValidation(projectPath: string, ccsInPlace: boolean): Promise<BuildValidationReport> {
   const operationId = crypto.randomUUID();
   activeBuildOperation = operationId;
-  const panel = document.createElement("div");
-  panel.className = "validation-result live-log";
-  panel.append(textBlock("strong", "实时构建日志"));
-  liveLogView = document.createElement("pre");
-  panel.append(liveLogView);
-  statusView.append(panel);
+  appendLog("BUILD  启动真实工具链构建验证");
+  terminalLog.textContent += "\n";
+  liveLogView = terminalLog;
   try {
     return await invoke<BuildValidationReport>("validate_project_build", {
       projectPath,
@@ -934,6 +922,7 @@ function markStep(name: "resource" | "project" | "output", state: "idle" | "read
 
 function setBusy(busy: boolean, title?: string, detail?: string): void {
   document.body.classList.toggle("is-busy", busy);
+  terminalState.textContent = busy ? "运行中" : "就绪";
   document.querySelectorAll<HTMLButtonElement>("button").forEach((button) => {
     button.disabled = busy;
   });
@@ -1008,50 +997,25 @@ async function cleanupValidationCopy(path: string): Promise<void> {
 function showStatus(title: string, detail = "", error = false): void {
   statusView.className = error ? "status error" : "status muted";
   statusView.replaceChildren(textBlock("strong", title), textBlock("span", detail));
+  appendLog(`${error ? "ERROR" : "INFO "}  ${title}${detail ? ` · ${detail}` : ""}`);
 }
 
 function showSetupStatus(title: string, detail = "", error = false): void {
   setupStatusView.className = error ? "status error" : "status muted";
   setupStatusView.replaceChildren(textBlock("strong", title), textBlock("span", detail));
-}
-
-function showSettingsStatus(title: string, detail = "", error = false): void {
-  settingsStatusView.className = error ? "settings-status error" : "settings-status muted";
-  settingsStatusView.replaceChildren(textBlock("strong", title), textBlock("span", detail));
+  appendLog(`${error ? "ERROR" : "INFO "}  ${title}${detail ? ` · ${detail}` : ""}`);
 }
 
 function showCurrentStatus(title: string, detail = "", error = false): void {
   if (appMode === "setup") showSetupStatus(title, detail, error);
-  else if (appMode === "settings") showSettingsStatus(title, detail, error);
   else showStatus(title, detail, error);
 }
 
-function isColorTheme(value: string | undefined): value is ColorTheme {
-  return value === "ti-red" || value === "tech-blue" || value === "teal" || value === "violet";
-}
-
-function colorThemeLabel(theme: ColorTheme): string {
-  return {
-    "ti-red": "TI 红",
-    "tech-blue": "科技蓝",
-    teal: "青绿色",
-    violet: "紫色",
-  }[theme];
-}
-
-function applyColorTheme(theme: ColorTheme): void {
-  colorTheme = theme;
-  document.body.dataset.colorTheme = theme;
-  saveSetting("colorTheme", theme);
-  colorThemeButtons.forEach((button) => {
-    const selected = button.dataset.colorTheme === theme;
-    button.setAttribute("aria-checked", String(selected));
-    button.classList.toggle("selected", selected);
-  });
-  if (appMode === "settings") {
-    directionView.textContent = colorThemeLabel(theme);
-    showSettingsStatus(`已切换为${colorThemeLabel(theme)}`, "配色已自动保存在本机。");
-  }
+function appendLog(message: string): void {
+  const timestamp = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+  const prefix = terminalLog.textContent?.trim() ? "\n" : "";
+  terminalLog.textContent += `${prefix}[${timestamp}] ${message}`;
+  terminalLog.scrollTop = terminalLog.scrollHeight;
 }
 
 function setting(key: string, fallback = ""): string {
