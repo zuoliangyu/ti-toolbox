@@ -1,10 +1,54 @@
-use std::{path::Path, process::Command};
-use tauri::Emitter;
+use std::{
+    collections::HashMap,
+    path::Path,
+    process::Command,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+};
+use tauri::{Emitter, Manager};
 use ti_toolbox_core::{
     BuildValidationReport, ConversionReport, ConversionRequest, EnvironmentDiscovery,
     EnvironmentRequest, KeilEnvironmentDiscovery, KeilEnvironmentRequest, KeilSysConfigRequest,
     KeilSysConfigResult, ProjectInspection,
 };
+
+/// 正在运行的构建：operationId -> 取消标志。
+///
+/// 校验跑在 `spawn_blocking` 的线程里，命令本身在等它返回，所以取消不可能走同一条调用链——
+/// 只能由另一条命令去翻一个共享的标志位，构建线程在两次轮询之间读到它然后杀掉子进程。
+#[derive(Default)]
+struct BuildRegistry(Mutex<HashMap<String, Arc<AtomicBool>>>);
+
+impl BuildRegistry {
+    /// 锁只在增删查的一瞬间持有，从不跨越 await 或子进程等待，所以中毒的唯一可能是
+    /// 持锁期间 panic；真出现了也不该让整个应用挂掉，兜底给一个空表继续跑。
+    fn register(&self, operation_id: &str) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut running) = self.0.lock() {
+            running.insert(operation_id.to_string(), Arc::clone(&flag));
+        }
+        flag
+    }
+
+    fn finish(&self, operation_id: &str) {
+        if let Ok(mut running) = self.0.lock() {
+            running.remove(operation_id);
+        }
+    }
+
+    fn cancel(&self, operation_id: &str) -> bool {
+        let Ok(running) = self.0.lock() else {
+            return false;
+        };
+        let Some(flag) = running.get(operation_id) else {
+            return false;
+        };
+        flag.store(true, Ordering::SeqCst);
+        true
+    }
+}
 
 #[tauri::command]
 async fn discover_environment(request: EnvironmentRequest) -> Result<EnvironmentDiscovery, String> {
@@ -55,6 +99,8 @@ fn is_allowed_external_link(url: &str) -> bool {
         url,
         "https://space.bilibili.com/27619688"
             | "https://github.com/zuoliangyu/ti-toolbox"
+            // 便携版没法自动更新，只能把用户送到这里手动下载，见 is_portable_install。
+            | "https://github.com/zuoliangyu/ti-toolbox/releases/latest"
             | "https://www.bilibili.com/video/BV1uB376hEBL/"
             | "https://v.douyin.com/hlehfwTYdcM/"
             | "https://my.feishu.cn/wiki/W2SXwSM0YiE7WykFMSlcrPqCnMg?from=from_copylink"
@@ -93,7 +139,10 @@ async fn validate_project_build(
     search_depth: u8,
     operation_id: String,
 ) -> Result<BuildValidationReport, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    let cancelled = app.state::<BuildRegistry>().register(&operation_id);
+    let finished = operation_id.clone();
+    let emitter = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
         ti_toolbox_core::validate_project_build_with_progress(
             Path::new(&project_path),
             Path::new(&ccs_path),
@@ -101,17 +150,47 @@ async fn validate_project_build(
             ccs_in_place,
             search_depth,
             |chunk| {
-                let _ = app.emit("build-log", (operation_id.as_str(), chunk));
+                let _ = emitter.emit("build-log", (operation_id.as_str(), chunk));
             },
+            || cancelled.load(Ordering::SeqCst),
         )
     })
-    .await
-    .map_err(|error| format!("构建验证任务异常结束：{error}"))?
+    .await;
+    // 无论构建成功、失败还是线程直接崩了，标志位都要摘掉——留着的话，
+    // 下一次恰好复用同一个 id 会被立刻取消，而且这张表会一直长下去。
+    app.state::<BuildRegistry>().finish(&finished);
+    result.map_err(|error| format!("构建验证任务异常结束：{error}"))?
+}
+
+/// 取消一次正在跑的构建验证。找不到对应的构建时返回 false（用户点得太晚，
+/// 构建自己已经结束了），这不是错误，前端照常收尾即可。
+#[tauri::command]
+fn cancel_build(registry: tauri::State<'_, BuildRegistry>, operation_id: String) -> bool {
+    registry.cancel(&operation_id)
 }
 
 #[tauri::command]
 fn cleanup_validation_copy(path: String) -> Result<(), String> {
     ti_toolbox_core::cleanup_validation_copy(Path::new(&path))
+}
+
+/// 判断当前这份程序是不是从便携版 zip 里解出来直接跑的。
+///
+/// 更新器下发的是 NSIS 安装包，装到的是安装路径而不是便携版所在的目录：便携版用户点了
+/// 「立即更新」，结果是磁盘上多出一份装好的新版本，而他手上这个 exe 纹丝不动，
+/// 下次打开还是旧版、还是提示有更新。所以便携版要提前拦下来，改为引导手动下载。
+///
+/// 判据是 exe 同级有没有 NSIS 生成的 `uninstall.exe`——便携版 zip 里只有 exe 一个文件。
+/// 万一判错，方向也是「让装过的用户去手动下载」，不会把便携版推进那个死循环。
+#[tauri::command]
+fn is_portable_install() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(directory) = exe.parent() else {
+        return false;
+    };
+    !directory.join("uninstall.exe").is_file()
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -120,6 +199,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(BuildRegistry::default())
         .invoke_handler(tauri::generate_handler![
             discover_environment,
             discover_keil_environment,
@@ -128,7 +208,9 @@ pub fn run() {
             inspect_project,
             convert_project,
             validate_project_build,
-            cleanup_validation_copy
+            cancel_build,
+            cleanup_validation_copy,
+            is_portable_install
         ])
         .run(tauri::generate_context!())
         .expect("启动 TI工具箱 失败");
@@ -143,6 +225,7 @@ mod tests {
         for url in [
             "https://space.bilibili.com/27619688",
             "https://github.com/zuoliangyu/ti-toolbox",
+            "https://github.com/zuoliangyu/ti-toolbox/releases/latest",
             "https://www.bilibili.com/video/BV1uB376hEBL/",
             "https://v.douyin.com/hlehfwTYdcM/",
             "https://my.feishu.cn/wiki/W2SXwSM0YiE7WykFMSlcrPqCnMg?from=from_copylink",
@@ -172,8 +255,9 @@ mod tests {
             "http://www.keil.arm.com/packs/",
             "file:///C:/Windows/System32/calc.exe",
             "javascript:alert(1)",
-            // 白名单条目的近似变体。
+            // 白名单条目的近似变体：白名单里有 `/releases/latest`，这两条都不该沾光。
             "https://github.com/zuoliangyu/ti-toolbox/releases",
+            "https://github.com/zuoliangyu/ti-toolbox/releases/latest/download/x.exe",
             "https://space.bilibili.com/27619688/dynamic",
             // rundll32 参数注入的尝试。
             "https://www.keil.arm.com/packs/\" C:\\Windows\\System32\\calc.exe",

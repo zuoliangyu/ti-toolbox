@@ -924,28 +924,66 @@ fn delete_registry_value(key: &str, name: &str) -> Result<(), String> {
         .ok_or_else(|| format!("清理 Keil Tools 配置项 {name} 失败"))
 }
 
-pub fn validate_project_build_with_progress<F>(
+/// 用户点了取消之后各层统一返回这个错误。前端靠它把「取消」和真正的失败区分开，
+/// 所以两边必须是同一个字符串——改这里就要同步改 `src/main.ts`。
+pub const BUILD_CANCELLED: &str = "构建已被用户取消";
+
+/// 构建过程要往外传的两件事：日志，以及「用户是不是点了取消」。
+///
+/// 打包成一个上下文而不是给每层各加一个参数，是因为校验链路有六七层深
+/// （validate_* → run_ccs → run_streaming_command），逐层加参数很容易漏掉某一层，
+/// 而漏掉的那一层恰恰就是取消按钮按下去没反应的地方。
+pub struct BuildContext<'a> {
+    progress: &'a mut dyn FnMut(&str),
+    cancelled: &'a dyn Fn() -> bool,
+}
+
+impl BuildContext<'_> {
+    fn emit(&mut self, chunk: &str) {
+        (self.progress)(chunk);
+    }
+
+    fn cancelled(&self) -> bool {
+        (self.cancelled)()
+    }
+
+    /// 在每个会拉起子进程的步骤之前调一次：已经取消了就不该再启动下一个进程。
+    fn bail_if_cancelled(&self) -> Result<(), String> {
+        if self.cancelled() {
+            return Err(BUILD_CANCELLED.into());
+        }
+        Ok(())
+    }
+}
+
+pub fn validate_project_build_with_progress<F, C>(
     project_path: &Path,
     ccs_path: &Path,
     keil_path: &Path,
     ccs_in_place: bool,
     search_depth: u8,
     mut progress: F,
+    cancelled: C,
 ) -> Result<BuildValidationReport, String>
 where
     F: FnMut(&str),
+    C: Fn() -> bool,
 {
     check_search_depth(search_depth)?;
+    let mut context = BuildContext {
+        progress: &mut progress,
+        cancelled: &cancelled,
+    };
     match detect_project(project_path)? {
         ProjectKind::Ccs => validate_ccs_build(
             ccs_path,
             project_path,
             ccs_in_place,
             search_depth,
-            &mut progress,
+            &mut context,
         ),
         ProjectKind::Keil => {
-            validate_keil_build(keil_path, project_path, search_depth, &mut progress)
+            validate_keil_build(keil_path, project_path, search_depth, &mut context)
         }
     }
 }
@@ -973,7 +1011,7 @@ fn validate_ccs_build(
     project_path: &Path,
     ccs_in_place: bool,
     search_depth: u8,
-    progress: &mut dyn FnMut(&str),
+    context: &mut BuildContext<'_>,
 ) -> Result<BuildValidationReport, String> {
     let server = locate_ccs_server(ccs_path, search_depth)?;
     let ccs_root = server
@@ -1011,20 +1049,21 @@ fn validate_ccs_build(
         if uses_temp_project {
             import_arguments.push("-ccs.copyIntoWorkspace");
         }
-        progress("===== 导入 CCS 工程 =====\n");
+        context.emit("===== 导入 CCS 工程 =====\n");
         let import = run_ccs(
             &server,
             &metadata,
             &workspace,
             "importProject",
             &import_arguments,
-            progress,
+            context,
         )?;
         if !import.status.success() {
             return Err(format!("CCS 导入工程失败：\n{}", import.log));
         }
 
-        progress("\n===== CCS Clean Build =====\n");
+        context.bail_if_cancelled()?;
+        context.emit("\n===== CCS Clean Build =====\n");
         let clean = run_ccs(
             &server,
             &metadata,
@@ -1037,9 +1076,10 @@ fn validate_ccs_build(
                 "clean",
                 "-ccs.listProblems",
             ],
-            progress,
+            context,
         )?;
-        progress("\n===== CCS Full Build =====\n");
+        context.bail_if_cancelled()?;
+        context.emit("\n===== CCS Full Build =====\n");
         let full = run_ccs(
             &server,
             &metadata,
@@ -1052,7 +1092,7 @@ fn validate_ccs_build(
                 "full",
                 "-ccs.listProblems",
             ],
-            progress,
+            context,
         )?;
         let normal_success = clean.status.success() && full.status.success();
         let mut log = format!("{}\n{}", clean.log, full.log);
@@ -1075,8 +1115,9 @@ fn validate_ccs_build(
         };
         let build_dir = find_ccs_build_dir(&built_project, 4)
             .ok_or("CCS 构建成功，但未找到生成的 makefile/ccsObjs.opt")?;
-        progress("\n===== CCS 严格编译验证（链接时保留未使用 section）=====\n");
-        let strict = run_strict_ccs_link(&gmake, &build_dir, &temp_path, progress)?;
+        context.bail_if_cancelled()?;
+        context.emit("\n===== CCS 严格编译验证（链接时保留未使用 section）=====\n");
+        let strict = run_strict_ccs_link(&gmake, &build_dir, &temp_path, context)?;
         let CommandResult {
             status,
             log: strict_log,
@@ -1137,7 +1178,7 @@ fn run_ccs(
     workspace: &Path,
     application: &str,
     arguments: &[&str],
-    progress: &mut dyn FnMut(&str),
+    context: &mut BuildContext<'_>,
 ) -> Result<CommandResult, String> {
     let application = ccs_application(server, application);
     let mut command = Command::new(server);
@@ -1148,7 +1189,16 @@ fn run_ccs(
         .arg("-ccs.defaultImportDestination")
         .arg(workspace)
         .args(arguments);
-    run_streaming_command(&mut command, progress).map_err(|error| format!("CCS 调用失败：{error}"))
+    run_streaming_command(&mut command, context).map_err(|error| prefixed("CCS 调用失败", error))
+}
+
+/// 给子进程错误加上「哪一步失败了」的前缀，但取消例外：前端靠这条消息原样相等
+/// 来区分「用户主动取消」和「真的构建挂了」，套一层前缀就对不上了。
+fn prefixed(prefix: &str, error: String) -> String {
+    if error == BUILD_CANCELLED {
+        return error;
+    }
+    format!("{prefix}：{error}")
 }
 
 fn ccs_application(server: &Path, application: &str) -> String {
@@ -1168,7 +1218,7 @@ fn run_strict_ccs_link(
     gmake: &Path,
     build_dir: &Path,
     temp: &Path,
-    progress: &mut dyn FnMut(&str),
+    context: &mut BuildContext<'_>,
 ) -> Result<CommandResult, String> {
     let makefile = fs::read_to_string(build_dir.join("makefile"))
         .map_err(|error| format!("无法读取 CCS makefile：{error}"))?;
@@ -1182,8 +1232,8 @@ fn run_strict_ccs_link(
         .arg(&target)
         .args(["-r", "-O"])
         .current_dir(build_dir);
-    let output = run_streaming_command(&mut command, progress)
-        .map_err(|error| format!("CCS 严格链接失败：{error}"));
+    let output = run_streaming_command(&mut command, context)
+        .map_err(|error| prefixed("CCS 严格链接失败", error));
     let _ = fs::remove_file(&strict_makefile);
     for artifact in artifacts {
         let _ = fs::remove_file(build_dir.join(artifact));
@@ -1228,7 +1278,7 @@ fn validate_keil_build(
     keil_path: &Path,
     project_path: &Path,
     search_depth: u8,
-    progress: &mut dyn FnMut(&str),
+    context: &mut BuildContext<'_>,
 ) -> Result<BuildValidationReport, String> {
     let uv4 = locate_uv4(keil_path, search_depth)?;
     let project = if project_path.is_file() {
@@ -1251,25 +1301,45 @@ fn validate_keil_build(
             ));
         }
     }
-    progress("===== Keil Build =====\n");
-    let status = Command::new(&uv4)
+    context.bail_if_cancelled()?;
+    context.emit("===== Keil Build =====\n");
+    // UV4 只往 -o 指定的文件里写日志，没有 stdout 可流。原先用 `.status()` 阻塞等它跑完，
+    // 于是（一）整个构建期间前端一行日志都看不到，跑完才一次性刷出来；
+    // （二）阻塞在 wait 上，取消按钮按下去也没人理。改成 spawn + 轮询日志文件两者都解决。
+    let mut child = Command::new(&uv4)
         .arg("-b")
         .arg(&project)
         .arg("-o")
         .arg(&log_path)
-        .status()
+        .spawn()
         .map_err(|error| format!("无法启动 Keil：{error}"))?;
 
-    let deadline = Instant::now() + Duration::from_secs(120);
+    // UV4 退出之后日志还可能在刷盘，所以这个超时从「进程已退出」那一刻才开始算；
+    // 从 spawn 就开始计时会把一次正常的、超过两分钟的大工程构建直接判成超时。
+    let mut deadline = None;
+    let mut exit_status = None;
     let mut emitted = 0;
     let log = loop {
+        if context.cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(BUILD_CANCELLED.into());
+        }
+        if exit_status.is_none() {
+            exit_status = child
+                .try_wait()
+                .map_err(|error| format!("无法获取 Keil 构建进程状态：{error}"))?;
+            if exit_status.is_some() {
+                deadline = Some(Instant::now() + Duration::from_secs(120));
+            }
+        }
         if let Ok(bytes) = fs::read(&log_path) {
             if bytes.len() < emitted {
                 emitted = 0;
             }
             if bytes.len() > emitted {
                 let chunk = String::from_utf8_lossy(&bytes[emitted..]);
-                progress(&chunk);
+                context.emit(&chunk);
                 emitted = bytes.len();
             }
             let log = String::from_utf8_lossy(&bytes).into_owned();
@@ -1277,10 +1347,17 @@ fn validate_keil_build(
                 break log;
             }
         }
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err("等待 Keil 构建日志超时".into());
         }
         thread::sleep(Duration::from_millis(200));
+    };
+    // 日志写完了但进程可能还差最后一步收尾，这里的等待是有界的。
+    let status = match exit_status {
+        Some(status) => status,
+        None => child
+            .wait()
+            .map_err(|error| format!("等待 Keil 构建进程结束失败：{error}"))?,
     };
     // UV4 -b 的退出码：0 = 没有错误也没有警告，1 = 只有警告，>= 2 一律代表出错
     // （2 错误、3 致命错误、11/12/15 打不开工程或设备库等）。
@@ -1537,7 +1614,7 @@ fn sweep_stale_validation_dirs() {
 
 fn run_streaming_command(
     command: &mut Command,
-    progress: &mut dyn FnMut(&str),
+    context: &mut BuildContext<'_>,
 ) -> Result<CommandResult, String> {
     fn forward<R: Read + Send + 'static>(stream: R, sender: mpsc::Sender<Vec<u8>>) {
         thread::spawn(move || {
@@ -1583,18 +1660,28 @@ fn run_streaming_command(
     // 所以按「空闲时长」超时而不是总时长：只要还在往外吐日志就一直等（大工程编译几十分钟
     // 也正常），连续这么久一个字节都没有才判定卡死并杀掉子进程。
     const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+    // 取消是用户点一下按钮就该有反应的事，所以按这个间隔醒来查一次，而不是一觉睡到
+    // IDLE_TIMEOUT——否则一个安静的构建最长要十分钟后才发现自己已经被取消了。
+    const POLL_INTERVAL: Duration = Duration::from_millis(200);
 
     let mut log = String::new();
+    let mut idle_since = Instant::now();
     loop {
-        match receiver.recv_timeout(IDLE_TIMEOUT) {
+        if context.cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(BUILD_CANCELLED.into());
+        }
+        match receiver.recv_timeout(POLL_INTERVAL) {
             Ok(bytes) => {
                 let chunk = String::from_utf8_lossy(&bytes);
-                progress(&chunk);
+                context.emit(&chunk);
                 log.push_str(&chunk);
+                idle_since = Instant::now();
             }
             // 两个转发线程都退出了，说明 stdout/stderr 都已经关闭。
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
+            Err(mpsc::RecvTimeoutError::Timeout) if idle_since.elapsed() >= IDLE_TIMEOUT => {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!(
@@ -1602,6 +1689,7 @@ fn run_streaming_command(
                     IDLE_TIMEOUT.as_secs() / 60
                 ));
             }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
     let status = child.wait().map_err(|error| error.to_string())?;
@@ -3781,5 +3869,53 @@ Build Time Elapsed: 00:00:01"#
         let unrelated = temp_dir("unrelated");
         assert!(cleanup_validation_copy(&unrelated).is_err());
         fs::remove_dir_all(unrelated).unwrap();
+    }
+
+    /// 前端靠「错误信息等于 BUILD_CANCELLED」把取消和真正的构建失败区分开，
+    /// 而取消可能发生在任何一层。中间层给错误加前缀时必须放过这一条，
+    /// 否则用户点了取消，界面上弹出来的是一句「CCS 调用失败」。
+    #[test]
+    fn keeps_the_cancellation_message_intact_through_the_layers() {
+        assert_eq!(
+            prefixed("CCS 调用失败", BUILD_CANCELLED.into()),
+            BUILD_CANCELLED
+        );
+        assert_eq!(
+            prefixed("CCS 严格链接失败", "拒绝访问".into()),
+            "CCS 严格链接失败：拒绝访问"
+        );
+
+        let cancelled = || true;
+        let mut sink = |_: &str| {};
+        let context = BuildContext {
+            progress: &mut sink,
+            cancelled: &cancelled,
+        };
+        assert_eq!(context.bail_if_cancelled().unwrap_err(), BUILD_CANCELLED);
+    }
+
+    /// 取消的实际效果是「子进程被杀掉」，不只是返回一个错误——原先没有这条路径时，
+    /// 用户唯一的出路是去任务管理器里结束 eclipsec.exe。
+    #[test]
+    #[cfg(windows)]
+    fn cancelling_kills_the_running_child_process() {
+        let cancelled = || true;
+        let mut sink = |_: &str| {};
+        let mut context = BuildContext {
+            progress: &mut sink,
+            cancelled: &cancelled,
+        };
+        // ping 会跑差不多一分钟；测试若在秒级返回，就说明它确实是被杀掉的而不是跑完的。
+        let mut command = Command::new("cmd");
+        command.args(["/c", "ping", "-n", "60", "127.0.0.1"]);
+        let started = Instant::now();
+        let Err(error) = run_streaming_command(&mut command, &mut context) else {
+            panic!("取消之后不该返回构建结果");
+        };
+        assert_eq!(error, BUILD_CANCELLED);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "子进程没有被真正结束"
+        );
     }
 }
