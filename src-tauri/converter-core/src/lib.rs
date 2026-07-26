@@ -2351,6 +2351,16 @@ fn resolve_source_file(
         if let Some(parent) = uvprojx.parent() {
             allowed.push(parent.to_path_buf());
             candidates.push(parent.join(relative));
+            // .uvprojx 通常住在工程根下的 keil\ 子目录里，源文件放在上一层，用
+            // `..\empty.c` 引用——TI SDK 自带的样例就是这个布局。而本工具在工程根同时
+            // 存在 keil\ 和 ticlang\ 时会拒绝解析、要求用户选到更具体的子目录，于是
+            // 用户被迫选中 keil\，`..\` 就必然越界。不放行这一层的话，官方样例工程
+            // 一个都转不了（真机实测踩到）。
+            //
+            // 只放行一层：`..\empty.c` 可以，`..\..\..\secret.c` 和绝对路径仍然被挡。
+            if let Some(grandparent) = parent.parent() {
+                allowed.push(grandparent.to_path_buf());
+            }
         }
     }
     let boundaries: Vec<PathBuf> = allowed
@@ -4918,14 +4928,21 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
         let project = synthetic_keil_project(&root);
         let output = root.join("output");
 
-        // 工程目录之外的「机密」文件。
-        let secret = root.join("secret.c");
+        // 「机密」文件放在工程根的**上两层**。只上一层是合法布局——TI SDK 自带的
+        // Keil 样例就是 `keil\x.uvprojx` + `..\empty.c`，挡掉它等于官方工程一个都转不了。
+        // 所以这里要验证的是「再往上就不行」，以及绝对路径一律不行。
+        let secret = root.parent().unwrap().join("ti-toolbox-escape-secret.c");
         fs::write(&secret, "const char *token = \"do-not-leak\";\n").unwrap();
+        let absolute = secret.to_string_lossy().replace('/', "\\");
 
-        // 让 .uvprojx 用 ..\ 指向它，另外再放一个根本不存在的文件。
+        // 一个爬两层的相对路径、一个绝对路径，外加一个根本不存在的文件。
         fs::write(
             project.join("Blinky.uvprojx"),
-            r#"<Project><Targets><Target><TargetName>Blinky</TargetName><TargetOption><TargetCommonOption><Device>MSPM0G3507</Device></TargetCommonOption></TargetOption><Groups><Group><GroupName>App</GroupName><Files><File><FileName>main.c</FileName><FileType>1</FileType><FilePath>main.c</FilePath></File><File><FileName>secret.c</FileName><FileType>1</FileType><FilePath>..\secret.c</FilePath></File><File><FileName>ghost.c</FileName><FileType>1</FileType><FilePath>ghost.c</FilePath></File></Files></Group></Groups></Target></Targets></Project>"#,
+            format!(
+                r#"<Project><Targets><Target><TargetName>Blinky</TargetName><TargetOption><TargetCommonOption><Device>MSPM0G3507</Device></TargetCommonOption></TargetOption><Groups><Group><GroupName>App</GroupName><Files><File><FileName>main.c</FileName><FileType>1</FileType><FilePath>main.c</FilePath></File><File><FileName>secret.c</FileName><FileType>1</FileType><FilePath>..\..\{}</FilePath></File><File><FileName>abs.c</FileName><FileType>1</FileType><FilePath>{}</FilePath></File><File><FileName>ghost.c</FileName><FileType>1</FileType><FilePath>ghost.c</FilePath></File></Files></Group></Groups></Target></Targets></Project>"#,
+                secret.file_name().unwrap().to_string_lossy(),
+                absolute,
+            ),
         )
         .unwrap();
 
@@ -4954,6 +4971,57 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
 
         // 正常文件照常复制。
         assert!(output.join("src/main.c").is_file());
+        // 探针文件建在 temp 根下（要爬两层才够得着），得单独清掉。
+        let _ = fs::remove_file(&secret);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 回归：TI SDK 自带的 Keil 样例是 `<工程根>/keil/x.uvprojx` + `..\empty.c` 这个布局，
+    /// 而本工具在工程根同时存在 keil\ 和 ticlang\ 时会拒绝解析、要求用户选到更具体的
+    /// 子目录——用户被迫选中 keil\，`..\` 就必然越界。边界只锁到 .uvprojx 所在目录的话，
+    /// 官方样例工程一个都转不了（真机跑 SDK 2.10.00.04 的 empty 样例时踩到）。
+    #[test]
+    fn converts_the_layout_ti_ships_where_sources_live_one_level_above_the_uvprojx() {
+        let root = temp_dir("e2e-ti-layout");
+        let sdk = synthetic_sdk(&root, "MSPM0G3507");
+        // 工程根放源文件，.uvprojx 单独放在 keil\ 子目录里。
+        let family = root.join("empty");
+        let keil = family.join("keil");
+        fs::create_dir_all(&keil).unwrap();
+        fs::write(
+            family.join("empty.c"),
+            "#include \"cfg.h\"\nint main(void){return 0;}",
+        )
+        .unwrap();
+        fs::write(family.join("cfg.h"), "#pragma once\n").unwrap();
+        fs::write(
+            keil.join("empty_LP_MSPM0G3507_nortos_keil.uvprojx"),
+            r#"<Project><Targets><Target><TargetName>empty</TargetName><TargetOption><TargetCommonOption><Device>MSPM0G3507</Device></TargetCommonOption></TargetOption><Groups><Group><GroupName>App</GroupName><Files><File><FileName>empty.c</FileName><FileType>1</FileType><FilePath>..\empty.c</FilePath></File><File><FileName>cfg.h</FileName><FileType>5</FileType><FilePath>..\cfg.h</FilePath></File></Files></Group></Groups></Target></Targets></Project>"#,
+        )
+        .unwrap();
+
+        let output = root.join("output");
+        let report = convert_project(&ConversionRequest {
+            // 用户被迫选到 keil\ 这一层。
+            project_path: keil.to_string_lossy().into_owned(),
+            sdk_path: sdk.to_string_lossy().into_owned(),
+            pack_path: String::new(),
+            sysconfig_path: String::new(),
+            output_path: output.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+
+        // 上一层的源文件和头文件都要被带过来，且不能报成「工程目录之外」。
+        let files = list_relative_files(&output).unwrap();
+        assert!(
+            files.iter().any(|path| path.ends_with("empty.c")),
+            "上一层的源文件没被复制：{files:?}"
+        );
+        let warnings = report.warnings.join("\n");
+        assert!(
+            !warnings.contains("工程目录之外"),
+            "合法的 TI 布局被当成越界：{warnings}"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -5130,9 +5198,23 @@ void SYSCFG_DL_init(void);"#,
         assert!(project_xml.contains("ti_msp_dl_config.h"));
         assert!(project_xml.contains("ti_msp_dl_config.c"));
         assert!(project_xml.contains("<RunUserProg1>1</RunUserProg1>"));
-        assert!(project_xml.contains("sysconfig_cli.bat&quot; -o &quot;$Psrc\\generated&quot;"));
-        assert!(project_xml.contains(".metadata\\product.json&quot; --compiler keil"));
-        assert!(project_xml.contains("$Psrc\\project.syscfg&quot;&quot;"));
+
+        // BeforeMake 的命令要解析出来再比对，不能对着序列化后的文本找 `&quot;`：
+        // 引号是否被转义成实体是 xmltree 的实现细节，写死实体形式会让这条断言在
+        // 依赖升级后无故变红——而命令本身完全正确（真机实测确认过）。
+        let parsed = Element::parse(fs::File::open(output.join(uvprojx)).unwrap()).unwrap();
+        let command = find_element(&parsed, "BeforeMake")
+            .and_then(|node| child_text(node, "UserProg1Name"))
+            .expect("BeforeMake 里没有 UserProg1Name");
+        assert!(
+            command.contains("sysconfig_cli.bat\" -o \"$Psrc\\generated\""),
+            "{command}"
+        );
+        assert!(
+            command.contains(".metadata\\product.json\" --compiler keil"),
+            "{command}"
+        );
+        assert!(command.contains("$Psrc\\project.syscfg\"\""), "{command}");
         let generated_header =
             fs::read_to_string(output.join("src/generated/ti_msp_dl_config.h")).unwrap();
         assert!(generated_header.contains("defined(__ARMCC_VERSION)"));
