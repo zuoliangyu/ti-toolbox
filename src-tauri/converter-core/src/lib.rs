@@ -780,11 +780,12 @@ fn query_registry_key(key: &str) -> Result<String, String> {
         .args(["query", key])
         .output()
         .map_err(|error| format!("无法读取 Keil Tools 配置：{error}"))?;
-    Ok(output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
-        .unwrap_or_default())
+    // 键不存在时 reg.exe 以非零码退出，这里当成「没配过」而非错误，返回空串。
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        Ok(String::new())
+    }
 }
 
 fn choose_keil_tool_slot(registry: &str, command: &str) -> Option<(u8, bool)> {
@@ -1325,10 +1326,7 @@ fn find_ccs_build_dir(root: &Path, depth: usize) -> Result<Option<PathBuf>, Stri
                 .metadata()
                 .and_then(|metadata| metadata.modified())
                 .unwrap_or(SystemTime::UNIX_EPOCH);
-            if best
-                .as_ref()
-                .map_or(true, |(current, _)| modified > *current)
-            {
+            if best.as_ref().is_none_or(|(current, _)| modified > *current) {
                 *best = Some((modified, root.to_path_buf()));
             }
         }
@@ -2786,6 +2784,20 @@ mod tests {
         path
     }
 
+    /// 端到端转换测试需要真实的 MSPM0 SDK（约 2 GB）、DFP pack 和样例工程。
+    /// 这些体积过大不适合入库，所以相关测试标了 `#[ignore]`，路径改由环境变量提供。
+    ///
+    /// 本地运行方式见 CONTRIBUTING.md「端到端测试」一节。
+    fn fixture(var: &str) -> String {
+        match std::env::var(var) {
+            Ok(value) if !value.trim().is_empty() => value,
+            _ => panic!(
+                "端到端测试需要环境变量 {var}，请先设置后再用 \
+                 `cargo test -p ti-toolbox-core -- --ignored` 运行（详见 CONTRIBUTING.md）"
+            ),
+        }
+    }
+
     #[test]
     fn detects_ccs_and_keil_projects_from_a_directory() {
         let ccs = temp_dir("ccs");
@@ -3192,19 +3204,97 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
     }
 
     #[test]
+    fn safe_source_path_keeps_ordinary_paths_under_src() {
+        assert_eq!(safe_source_path("main.c"), PathBuf::from("src/main.c"));
+        assert_eq!(
+            safe_source_path("drivers/uart/uart.c"),
+            PathBuf::from("src/drivers/uart/uart.c")
+        );
+        // CurDir 应当被静默丢弃，而不是当成一层目录。
+        assert_eq!(
+            safe_source_path("./drivers/./uart.c"),
+            PathBuf::from("src/drivers/uart.c")
+        );
+    }
+
+    #[test]
+    fn safe_source_path_diverts_escaping_paths_into_src_external() {
+        assert_eq!(
+            safe_source_path("../evil.c"),
+            PathBuf::from("src/external/evil.c")
+        );
+        assert_eq!(
+            safe_source_path("../../../../etc/passwd"),
+            PathBuf::from("src/external/etc/passwd")
+        );
+        // components() 不会化简 ..，中途的 .. 同样要触发改道。
+        assert_eq!(
+            safe_source_path("drivers/../../escape.c"),
+            PathBuf::from("src/external/drivers/escape.c")
+        );
+        assert_eq!(
+            safe_source_path("/etc/passwd"),
+            PathBuf::from("src/external/etc/passwd")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn safe_source_path_diverts_windows_absolute_and_unc_paths() {
+        assert_eq!(
+            safe_source_path(r"C:\Windows\System32\evil.c"),
+            PathBuf::from("src/external/Windows/System32/evil.c")
+        );
+        assert_eq!(
+            safe_source_path(r"\\server\share\evil.c"),
+            PathBuf::from("src/external/evil.c")
+        );
+        assert_eq!(
+            safe_source_path(r"..\..\evil.c"),
+            PathBuf::from("src/external/evil.c")
+        );
+    }
+
+    /// 这是把不可信的 .uvprojx / .projectspec 里声明的文件路径映射到输出目录时
+    /// 唯一的净化点，所以单独断言「无论输入什么，结果都留在 src/ 里面」。
+    #[test]
+    fn safe_source_path_never_escapes_src() {
+        let hostile = [
+            "..",
+            "../..",
+            "./../..",
+            "/",
+            "/../../root/.ssh/id_rsa",
+            r"C:\",
+            r"C:\..\..\Windows",
+            r"\\?\C:\Windows\evil.c",
+            "a/../../../../../../../../tmp/evil.c",
+            "",
+        ];
+        for input in hostile {
+            let result = safe_source_path(input);
+            assert!(
+                result.starts_with("src"),
+                "{input:?} 逃出了 src/：{result:?}"
+            );
+            assert!(
+                !result.components().any(|c| matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )),
+                "{input:?} 的结果里仍残留可逃逸的组件：{result:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "需要真实 SDK 与样例工程，用 --ignored 运行，见 fixture()"]
     fn converts_the_sample_ccs_project_to_keil() {
-        let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let output = temp_dir("ccs-to-keil").join("output");
         let report = convert_project(&ConversionRequest {
-            project_path: workspace.join("ccs_project").to_string_lossy().into_owned(),
-            sdk_path: workspace
-                .join("data/mspm0_sdk_2_10_00_04")
-                .to_string_lossy()
-                .into_owned(),
-            pack_path: workspace
-                .join("data/TexasInstruments.MSPM0G1X0X_G3X0X_DFP.1.3.1.pack")
-                .to_string_lossy()
-                .into_owned(),
+            project_path: fixture("TI_TOOLBOX_TEST_CCS_PROJECT"),
+            sdk_path: fixture("TI_TOOLBOX_TEST_SDK"),
+            pack_path: fixture("TI_TOOLBOX_TEST_PACK"),
             sysconfig_path: String::new(),
             output_path: output.to_string_lossy().into_owned(),
         })
@@ -3231,8 +3321,8 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
     }
 
     #[test]
+    #[ignore = "需要真实 SDK 与 DFP pack，用 --ignored 运行，见 fixture()"]
     fn ccs_to_keil_includes_sysconfig_files_generated_under_debug() {
-        let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let root = temp_dir("ccs-sysconfig");
         let input = root.join("input");
         let output = root.join("output");
@@ -3276,14 +3366,8 @@ void SYSCFG_DL_init(void);"#,
 
         let report = convert_project(&ConversionRequest {
             project_path: input.to_string_lossy().into_owned(),
-            sdk_path: workspace
-                .join("data/mspm0_sdk_2_10_00_04")
-                .to_string_lossy()
-                .into_owned(),
-            pack_path: workspace
-                .join("data/TexasInstruments.MSPM0G1X0X_G3X0X_DFP.1.3.1.pack")
-                .to_string_lossy()
-                .into_owned(),
+            sdk_path: fixture("TI_TOOLBOX_TEST_SDK"),
+            pack_path: fixture("TI_TOOLBOX_TEST_PACK"),
             sysconfig_path: sysconfig.to_string_lossy().into_owned(),
             output_path: output.to_string_lossy().into_owned(),
         })
@@ -3317,18 +3401,12 @@ void SYSCFG_DL_init(void);"#,
     }
 
     #[test]
+    #[ignore = "需要真实 SDK 与样例工程，用 --ignored 运行，见 fixture()"]
     fn converts_the_sample_keil_project_to_ccs() {
-        let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let output = temp_dir("keil-to-ccs").join("output");
         let report = convert_project(&ConversionRequest {
-            project_path: workspace
-                .join("keil_project/keil")
-                .to_string_lossy()
-                .into_owned(),
-            sdk_path: workspace
-                .join("data/mspm0_sdk_2_10_00_04")
-                .to_string_lossy()
-                .into_owned(),
+            project_path: fixture("TI_TOOLBOX_TEST_KEIL_PROJECT"),
+            sdk_path: fixture("TI_TOOLBOX_TEST_SDK"),
             pack_path: String::new(),
             sysconfig_path: String::new(),
             output_path: output.to_string_lossy().into_owned(),
