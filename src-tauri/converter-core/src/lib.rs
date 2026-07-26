@@ -2018,14 +2018,33 @@ fn include_ccs_sysconfig_outputs(
         ("ti_msp_dl_config.h", "header"),
         ("ti_msp_dl_config.c", "source"),
     ] {
-        if let Some(existing) = copied.iter().find(|file| {
+        // 工程自带这个文件时，原先只就地打个补丁就 continue，把它留在原来的相对位置。
+        // 但 generate_keil 无条件把 BeforeMake 配成 `-o "$Psrc\generated"`，而
+        // src/generated 又不在 IncludePath 里——用户在 Keil 里改了引脚、SysConfig 确实
+        // 重新生成了配置，编译的却还是老位置那份旧副本，而且没有任何报错。
+        // 统一挪到 src/generated，让 Groups、IncludePath 和 -o 三者指向同一处。
+        if let Some(index) = copied.iter().position(|file| {
             Path::new(&file.relative)
                 .file_name()
                 .and_then(|value| value.to_str())
                 .is_some_and(|value| value.eq_ignore_ascii_case(name))
         }) {
+            let current = copied[index].relative.clone();
+            let desired = format!("src/generated/{name}");
+            if !current.eq_ignore_ascii_case(&desired) {
+                let from = output.join(&current);
+                let to = output.join(&desired);
+                if let Some(parent) = to.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|error| format!("无法创建 {}：{error}", parent.display()))?;
+                }
+                fs::rename(&from, &to).map_err(|error| {
+                    format!("无法把 {} 移动到 {}：{error}", from.display(), to.display())
+                })?;
+                copied[index].relative = desired;
+            }
             if name.eq_ignore_ascii_case("ti_msp_dl_config.h") {
-                make_sysconfig_header_armclang_compatible(&output.join(&existing.relative))?;
+                make_sysconfig_header_armclang_compatible(&output.join(&copied[index].relative))?;
             }
             continue;
         }
@@ -4187,6 +4206,85 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
                 assert!(!excluded, "参与构建的文件被误标成排除：{line}");
             }
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 回归：工程自带 ti_msp_dl_config.c/h 时，原先只就地打个补丁就 continue，
+    /// 把它留在原来的相对位置。而 generate_keil 无条件把 BeforeMake 配成
+    /// `-o "$Psrc\generated"`——用户在 Keil 里改了引脚、SysConfig 确实重新生成了配置，
+    /// 编译的却还是老位置那份旧副本，而且没有任何报错。
+    #[test]
+    fn moves_existing_sysconfig_outputs_to_the_directory_sysconfig_regenerates_into() {
+        let root = temp_dir("sysconfig-relocate");
+        let output = root.join("output");
+        fs::create_dir_all(output.join("src")).unwrap();
+        fs::write(output.join("src/project.syscfg"), "// fixture").unwrap();
+        // 工程把生成文件放在 src/ 下（而不是 src/generated/）。
+        fs::write(
+            output.join("src/ti_msp_dl_config.h"),
+            "#if defined(__TI_COMPILER_VERSION__)\n\
+             #define SYSCONFIG_WEAK __attribute__((weak))\n\
+             #elif defined(__GNUC__)\n\
+             #define SYSCONFIG_WEAK __attribute__((weak))\n\
+             #endif\n\
+             void SYSCFG_DL_init(void);\n",
+        )
+        .unwrap();
+        fs::write(
+            output.join("src/ti_msp_dl_config.c"),
+            "void SYSCFG_DL_init(void){}",
+        )
+        .unwrap();
+
+        let mut copied = vec![
+            CopiedFile {
+                relative: "src/project.syscfg".into(),
+                group: "SysConfig".into(),
+                file_type: "syscfg".into(),
+                excluded: false,
+            },
+            CopiedFile {
+                relative: "src/ti_msp_dl_config.h".into(),
+                group: "SysConfig".into(),
+                file_type: "header".into(),
+                excluded: false,
+            },
+            CopiedFile {
+                relative: "src/ti_msp_dl_config.c".into(),
+                group: "SysConfig".into(),
+                file_type: "source".into(),
+                excluded: false,
+            },
+        ];
+
+        include_ccs_sysconfig_outputs(&root, &output, &mut copied).unwrap();
+
+        // 清单里的相对路径要更新到 SysConfig 实际会重新生成的位置。
+        let paths: Vec<&str> = copied.iter().map(|file| file.relative.as_str()).collect();
+        assert!(
+            paths.contains(&"src/generated/ti_msp_dl_config.h"),
+            "{paths:?}"
+        );
+        assert!(
+            paths.contains(&"src/generated/ti_msp_dl_config.c"),
+            "{paths:?}"
+        );
+        // 磁盘上也要真的搬过去，旧位置不能留下副本——否则 IncludePath 里两份都在，
+        // 编译器先找到哪份全看顺序。
+        assert!(output.join("src/generated/ti_msp_dl_config.h").is_file());
+        assert!(output.join("src/generated/ti_msp_dl_config.c").is_file());
+        assert!(
+            !output.join("src/ti_msp_dl_config.h").exists(),
+            "旧副本没删掉"
+        );
+        assert!(
+            !output.join("src/ti_msp_dl_config.c").exists(),
+            "旧副本没删掉"
+        );
+        // 搬完仍要打上 ArmClang 兼容补丁。
+        let header = fs::read_to_string(output.join("src/generated/ti_msp_dl_config.h")).unwrap();
+        assert!(header.contains("__ARMCC_VERSION"), "{header}");
+
         fs::remove_dir_all(root).unwrap();
     }
 
