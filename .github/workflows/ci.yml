@@ -1,0 +1,110 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # 三处版本号（Cargo workspace / tauri.conf.json / package.json）必须一致。
+  # 发布流程从 tauri.conf.json 读版本号，Cargo.toml 的注释也指向这里，
+  # 所以漂移必须在合入前拦下来，而不是等打了 tag 才发现装出来的包版本对不上。
+  versions:
+    name: Version consistency
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Compare declared versions
+        run: |
+          set -euo pipefail
+          cargo_version=$(sed -n '/^\[workspace\.package\]/,/^\[/p' src-tauri/Cargo.toml \
+            | sed -n 's/^version = "\(.*\)"/\1/p')
+          tauri_version=$(jq -r .version src-tauri/tauri.conf.json)
+          npm_version=$(jq -r .version package.json)
+          # Cargo.lock 落后于 Cargo.toml 会让发布流程的 `cargo build --locked` 失败，
+          # 在这里一起校验，免得等到打 tag 才炸。
+          lock_version=$(awk '/^name = "ti-toolbox"$/{f=1;next} f&&/^version = /{gsub(/[",]/,"");print $3;exit}' src-tauri/Cargo.lock)
+
+          echo "Cargo.toml   : $cargo_version"
+          echo "Cargo.lock   : $lock_version"
+          echo "tauri.conf   : $tauri_version"
+          echo "package.json : $npm_version"
+
+          if [ -z "$cargo_version" ]; then
+            echo "::error::无法从 src-tauri/Cargo.toml 的 [workspace.package] 读到版本号"
+            exit 1
+          fi
+          for other in "$lock_version" "$tauri_version" "$npm_version"; do
+            if [ "$other" != "$cargo_version" ]; then
+              echo "::error::版本号不一致，全部改成同一个值后再提交"
+              exit 1
+            fi
+          done
+
+  frontend:
+    name: Frontend typecheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --prefer-offline --no-audit
+
+      - name: Type check
+        run: npx tsc --noEmit
+
+  rust:
+    name: Rust checks
+    # 用 windows 而不是 ubuntu：这个 crate 调 reg.exe、按 Windows 路径语义处理盘符和 UNC，
+    # 还有 #[cfg(windows)] 的测试——在 Linux 上跑等于放过一半断言。
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Check formatting
+        working-directory: src-tauri
+        run: cargo fmt --all -- --check
+
+      # 工具链跟着 stable 走，新版 rustc 引入新 lint 时这一步可能突然变红；
+      # 那是提示去修（或按需 #[allow]），不是放宽这里的门禁。
+      - name: Clippy
+        working-directory: src-tauri
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # 端到端转换测试需要 ~2 GB 的 MSPM0 SDK 和真实工程，标了 #[ignore]，CI 不跑。
+      # 本地怎么跑见 CONTRIBUTING.md。
+      - name: Test
+        working-directory: src-tauri
+        run: cargo test --workspace --locked

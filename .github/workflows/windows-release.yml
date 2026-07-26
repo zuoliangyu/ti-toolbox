@@ -21,20 +21,22 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
+      # Actions 一律钉 commit SHA：这个 job 拿得到 contents: write 和签名私钥，
+      # 上游 tag 被移动就等于把这两样交出去。升级时连注释里的版本号一起改。
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 20
           cache: npm
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
 
       - name: Restore Rust cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
           workspaces: src-tauri -> target
 
@@ -46,6 +48,11 @@ jobs:
         shell: pwsh
         run: |
           $version = (Get-Content src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          # tag 和 tauri.conf.json 对不上时，装出来的包版本会和 release 名字不一致，
+          # 更新器还会因为 latest.json 的 version 不匹配而反复提示同一个版本。
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME does not match tauri.conf.json version $version (expected v$version)"
+          }
           "version=$version" >> $env:GITHUB_OUTPUT
 
       - name: Read release notes
@@ -65,9 +72,11 @@ jobs:
           $match.Groups['body'].Value.Trim() >> $env:GITHUB_OUTPUT
           $delimiter >> $env:GITHUB_OUTPUT
 
-      - name: Build installer and publish release
+      # 先发成草稿：更新器的 endpoint 指向 releases/latest/download/latest.json，
+      # 草稿的附件不会出现在那里，所以在下面的校验通过之前，用户不会被推到半成品版本。
+      - name: Build installer and publish draft release
         if: github.ref_type == 'tag'
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -76,16 +85,18 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: TI Toolbox ${{ github.ref_name }}
           releaseBody: ${{ steps.changelog.outputs.body }}
-          releaseDraft: false
+          releaseDraft: true
           prerelease: false
           includeUpdaterJson: true
           updaterJsonPreferNsis: true
           assetNamePattern: TI-Toolbox_[version]_[platform]_[arch][setup][ext]
-          args: --bundles nsis
+          # 第二个 `--` 之后的参数交给 cargo：Cargo.lock 若和 Cargo.toml 不同步就直接失败，
+          # 而不是在发布构建里悄悄改写锁文件。
+          args: --bundles nsis -- --locked
 
       - name: Build installer for manual run
         if: github.event_name == 'workflow_dispatch'
-        run: npm run tauri build -- --bundles nsis
+        run: npm run tauri build -- --bundles nsis -- --locked
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
@@ -93,7 +104,7 @@ jobs:
       # Tag workflows can restore caches created on the default branch.
       - name: Warm Rust release cache
         if: github.event_name == 'push' && github.ref_type == 'branch'
-        run: npm run tauri build -- --no-bundle
+        run: npm run tauri build -- --no-bundle -- --locked
 
       - name: Package portable app
         if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
@@ -106,7 +117,7 @@ jobs:
 
       - name: Upload workflow artifacts
         if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: TI-Toolbox-Windows-x64
           path: |
@@ -133,3 +144,12 @@ jobs:
           if ($latest.version -ne $expectedVersion -or -not $latest.notes.Trim() -or $windowsPlatforms.Count -eq 0) {
             throw 'latest.json is missing the expected version, release notes, or Windows installer'
           }
+
+      # 走到这里说明安装包、便携版和 latest.json 都齐了，才把草稿正式发出去。
+      # 上面任何一步失败，release 就停在草稿状态，用户侧什么都看不到。
+      - name: Publish release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release edit "$env:GITHUB_REF_NAME" --draft=false --latest
