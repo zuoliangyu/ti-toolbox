@@ -15,10 +15,12 @@ import {
   environmentReady as isEnvironmentReady,
   errorMessage,
   isCancellation,
+  isValidated,
   keilSetupReady as isKeilSetupReady,
   kindLabel,
   missingRequirements,
   sourceToolAvailable as isSourceToolAvailable,
+  type ConversionState,
 } from "./rules";
 import "./styles.css";
 
@@ -388,7 +390,7 @@ function sourceToolAvailable(): boolean {
 }
 
 /// 把当前散落在各处的状态收成一个快照，交给 rules.ts 判断准入。
-function conversionState() {
+function conversionState(): ConversionState {
   return {
     inspection,
     environment,
@@ -1148,14 +1150,19 @@ async function validateSourceProject(): Promise<void> {
 }
 
 async function convertProject(): Promise<void> {
-  if (!environmentReady() || !inspection || sourceValidationFailed || !outputInput.value) return;
-  if (inspection.kind === "ccs" && sourceValidatedPath !== projectInput.value) {
-    showStatus("转换前必须通过 CCS 严格构建验证", "普通编译可能不会报告未使用 section 中的 Error；请先执行严格构建验证。", true);
+  // 走和按钮禁用态同一份判据，不再手写一份平行的 if 链——原先那份和
+  // missingRequirements 并不等价（少了 ccsExecutable 和 validationFailed 两个前置），
+  // 于是 rules.test.ts 测的是按钮灰不灰，真正拦住转换的却是另一段代码。
+  const state = conversionState();
+  const missing = missingRequirements(state);
+  if (missing.length) {
+    showStatus("还不能开始转换", `请先完成：${missing.join("、")}`, true);
     return;
   }
+  if (!inspection) return;
   if (
     inspection.kind === "keil" &&
-    sourceValidatedPath !== projectInput.value &&
+    !isValidated(state) &&
     !(await askUser("源工程尚未通过真实工具链构建验证，转换结果可能保留原工程中的编译或链接错误。是否仍要继续转换？", {
       title: "源工程未经验证",
       kind: "warning",

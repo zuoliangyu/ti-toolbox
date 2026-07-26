@@ -9,6 +9,7 @@ import {
   keilSetupReady,
   kindLabel,
   missingRequirements,
+  isValidated,
   sourceToolAvailable,
   type ConversionState,
   type EnvironmentFacts,
@@ -126,6 +127,17 @@ describe("missingRequirements", () => {
   it("工程路径为空时不会把「空 === 空」误判成已验证", () => {
     const missing = missingRequirements(readyCcsState({ projectPath: "", validatedPath: "" }));
     expect(missing).toContain("CCS 严格构建验证");
+  });
+});
+
+describe("isValidated", () => {
+  it("工程路径为空时不能把「空 === 空」判成已验证", () => {
+    expect(isValidated(readyCcsState({ projectPath: "", validatedPath: "" }))).toBe(false);
+  });
+
+  it("验证过的必须是当前这个工程", () => {
+    expect(isValidated(readyCcsState())).toBe(true);
+    expect(isValidated(readyCcsState({ validatedPath: "D:\\projects\\另一个" }))).toBe(false);
   });
 });
 

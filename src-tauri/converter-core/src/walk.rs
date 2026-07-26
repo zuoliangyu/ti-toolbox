@@ -1,15 +1,30 @@
 //! 目录遍历。
 //!
-//! 这些函数曾经在 lib.rs 里各写各的，junction 的处理还互不一致：六处只判
+//! 这些函数曾经在 lib.rs 里各写各的，junction 的判断还互不一致：六处只判
 //! `file_type().is_dir()`，而 Windows 上 junction 的 file_type 既不是 file 也不是
-//! dir，于是链接后面那半棵树被整个跳过。[`should_descend`] 就是为了让这个判据
-//! 只有一份。
+//! dir，于是链接后面那半棵树被整个跳过。[`should_descend`] 让这个**判据**只有一份。
+//!
+//! 但「要不要跟随链接」是**调用点的策略**，不是判据的一部分——见 [`LinkPolicy`]。
 
 use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
 };
+
+/// 遇到 junction / 目录 symlink 时跟不跟进去。
+///
+/// 两种都有真实理由，所以必须由调用点显式选：
+/// - [`LinkPolicy::Follow`]：搜索起点是用户指定的安装目录或工程目录，链接后面确实
+///   可能藏着要找的东西（工具本体、共享驱动源码）。
+/// - [`LinkPolicy::RealDirsOnly`]：搜索目标一定是真目录，跟链接只会白走一大片。
+///   典型是找 CCS 构建产物：工程里常有指向 SDK 的链接，跟下去等于顺手把半个
+///   `C:\ti` 遍历一遍。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinkPolicy {
+    Follow,
+    RealDirsOnly,
+}
 
 /// 这个目录项该不该往下递归。
 ///
@@ -21,9 +36,19 @@ use std::{
 /// 嵌入式工程里用 junction 把共享驱动源码挂进工程树是常见做法，漏掉它们会让转换
 /// 悄悄少一批 .c，转出的工程链接报未定义符号，而转换本身报「成功」。
 ///
-/// 链接才额外 stat 一次目标，普通目录仍然只用枚举时就拿到的 file_type，不多付 syscall。
-pub(crate) fn should_descend(entry: &fs::DirEntry, file_type: &fs::FileType) -> bool {
-    file_type.is_dir() || (file_type.is_symlink() && entry.path().is_dir())
+/// `Follow` 下链接才额外 stat 一次目标，普通目录仍然只用枚举时就拿到的 file_type，
+/// 不多付 syscall；`RealDirsOnly` 一次都不多付。
+pub(crate) fn should_descend(
+    entry: &fs::DirEntry,
+    file_type: &fs::FileType,
+    policy: LinkPolicy,
+) -> bool {
+    match policy {
+        LinkPolicy::Follow => {
+            file_type.is_dir() || (file_type.is_symlink() && entry.path().is_dir())
+        }
+        LinkPolicy::RealDirsOnly => file_type.is_dir(),
+    }
 }
 
 pub(crate) fn find_tool_bounded(
@@ -68,7 +93,7 @@ pub(crate) fn find_tool_bounded(
                 {
                     return Ok(Some(entry.path()));
                 }
-                if level < depth && should_descend(&entry, &file_type) {
+                if level < depth && should_descend(&entry, &file_type, LinkPolicy::Follow) {
                     next.push(entry.path());
                 }
             }
@@ -78,24 +103,30 @@ pub(crate) fn find_tool_bounded(
     Ok(None)
 }
 
-pub(crate) fn find_named_file(
+/// 深度优先找第一个满足 `matches` 的文件。
+///
+/// [`find_named_file`] / [`find_project_file`] / [`find_first_file`] 曾经是这段循环的
+/// 三份逐行拷贝，只差一个谓词和深度上限——判据统一之后骨架还留着三份，改一处漏两处。
+///
+/// 目录项按文件名排序后再处理：`read_dir` 的顺序取决于文件系统状态，不排序的话
+/// 同一个工程目录在不同机器上可能选中不同的 `.uvprojx`，转换结果就不可复现了。
+fn find_file(
     root: &Path,
-    name: &str,
     remaining_depth: usize,
+    matches: &dyn Fn(&fs::DirEntry) -> bool,
 ) -> Result<Option<PathBuf>, String> {
-    for entry in fs::read_dir(root).map_err(|error| error.to_string())? {
-        let entry = entry.map_err(|error| error.to_string())?;
+    let mut entries = fs::read_dir(root)
+        .map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
         let file_type = entry.file_type().map_err(|error| error.to_string())?;
-        if file_type.is_file()
-            && entry
-                .file_name()
-                .to_string_lossy()
-                .eq_ignore_ascii_case(name)
-        {
+        if file_type.is_file() && matches(&entry) {
             return Ok(Some(entry.path()));
         }
-        if remaining_depth > 0 && should_descend(&entry, &file_type) {
-            if let Some(path) = find_named_file(&entry.path(), name, remaining_depth - 1)? {
+        if remaining_depth > 0 && should_descend(&entry, &file_type, LinkPolicy::Follow) {
+            if let Some(path) = find_file(&entry.path(), remaining_depth - 1, matches)? {
                 return Ok(Some(path));
             }
         }
@@ -103,16 +134,35 @@ pub(crate) fn find_named_file(
     Ok(None)
 }
 
+fn has_extension(entry: &fs::DirEntry, extension: &str) -> bool {
+    entry
+        .path()
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| value.eq_ignore_ascii_case(extension))
+}
+
+pub(crate) fn find_named_file(
+    root: &Path,
+    name: &str,
+    remaining_depth: usize,
+) -> Result<Option<PathBuf>, String> {
+    find_file(root, remaining_depth, &|entry| {
+        entry
+            .file_name()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(name)
+    })
+}
+
 pub(crate) fn list_relative_files(root: &Path) -> Result<Vec<String>, String> {
     let mut files = Vec::new();
     fn visit(root: &Path, current: &Path, files: &mut Vec<String>) -> Result<(), String> {
         for entry in fs::read_dir(current).map_err(|error| error.to_string())? {
             let entry = entry.map_err(|error| error.to_string())?;
-            if entry
-                .file_type()
-                .map_err(|error| error.to_string())?
-                .is_dir()
-            {
+            let file_type = entry.file_type().map_err(|error| error.to_string())?;
+            // 列的是转换输出目录，里面不该有链接；但判据不该在这里再写一份裸 is_dir()。
+            if should_descend(&entry, &file_type, LinkPolicy::Follow) {
                 visit(root, &entry.path(), files)?;
             } else {
                 files.push(
@@ -131,24 +181,9 @@ pub(crate) fn list_relative_files(root: &Path) -> Result<Vec<String>, String> {
     Ok(files)
 }
 
+/// 不限深度地找第一个该扩展名的文件。用在 SDK 模板目录这种层级已知有限的地方。
 pub(crate) fn find_first_file(root: &Path, extension: &str) -> Result<Option<PathBuf>, String> {
-    for entry in fs::read_dir(root).map_err(|error| error.to_string())? {
-        let entry = entry.map_err(|error| error.to_string())?;
-        let file_type = entry.file_type().map_err(|error| error.to_string())?;
-        if should_descend(&entry, &file_type) {
-            if let Some(path) = find_first_file(&entry.path(), extension)? {
-                return Ok(Some(path));
-            }
-        } else if entry
-            .path()
-            .extension()
-            .and_then(|value| value.to_str())
-            .is_some_and(|value| value.eq_ignore_ascii_case(extension))
-        {
-            return Ok(Some(entry.path()));
-        }
-    }
-    Ok(None)
+    find_file(root, usize::MAX, &|entry| has_extension(entry, extension))
 }
 
 pub(crate) fn find_project_file(
@@ -156,23 +191,7 @@ pub(crate) fn find_project_file(
     extension: &str,
     remaining_depth: usize,
 ) -> Result<Option<PathBuf>, String> {
-    for entry in fs::read_dir(root).map_err(|error| error.to_string())? {
-        let entry = entry.map_err(|error| error.to_string())?;
-        let file_type = entry.file_type().map_err(|error| error.to_string())?;
-        if file_type.is_file()
-            && entry
-                .path()
-                .extension()
-                .and_then(|value| value.to_str())
-                .is_some_and(|value| value.eq_ignore_ascii_case(extension))
-        {
-            return Ok(Some(entry.path()));
-        }
-        if remaining_depth > 0 && should_descend(&entry, &file_type) {
-            if let Some(path) = find_project_file(&entry.path(), extension, remaining_depth - 1)? {
-                return Ok(Some(path));
-            }
-        }
-    }
-    Ok(None)
+    find_file(root, remaining_depth, &|entry| {
+        has_extension(entry, extension)
+    })
 }

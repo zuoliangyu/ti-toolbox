@@ -60,7 +60,9 @@ pub fn discover_environment(request: &EnvironmentRequest) -> Result<EnvironmentD
         warnings.push("未找到 MSPM0 SDK；转换前需要手动选择".into());
     }
 
-    let ccs = discover_ccs(&request.ccs_path, request.search_depth);
+    // 只扫一次：既用来挑当前这套，也用来渲染多版本切换的下拉框。
+    let ccs_installations = list_ccs_installations();
+    let ccs = discover_ccs(&request.ccs_path, request.search_depth, &ccs_installations);
     if ccs.is_none() {
         warnings.push(if inspection.kind == ProjectKind::Ccs {
             "未找到 CCS；CCS → Keil 转换前必须通过严格构建验证".into()
@@ -68,8 +70,6 @@ pub fn discover_environment(request: &EnvironmentRequest) -> Result<EnvironmentD
             "未找到 CCS；仍可生成目标工程，但不能执行目标构建验证".into()
         });
     }
-    // 不管用户有没有手动指定都列出来：装了多套时界面用它渲染下拉框，随时可以切换。
-    let ccs_installations = list_ccs_installations();
     let keil = discover_keil(&request.keil_path, request.search_depth);
     if keil.is_none() {
         warnings.push(if inspection.kind == ProjectKind::Keil {
@@ -148,7 +148,8 @@ pub fn discover_keil_environment(
     let keil = discover_keil(&request.keil_path, request.search_depth);
     // Keil 环境这条路径上没有 CCS 输入框，但 SysConfig 最常见的位置恰恰是 CCS 安装目录
     // 里那一份。这里顺手按默认位置找一次 CCS，找不到也不影响后面的 C:\ti 兜底。
-    let ccs = discover_ccs("", request.search_depth);
+    let ccs_installations = list_ccs_installations();
+    let ccs = discover_ccs("", request.search_depth, &ccs_installations);
     let sysconfig = discover_sysconfig(
         &request.sysconfig_path,
         ccs.as_deref(),
@@ -166,10 +167,9 @@ pub fn discover_keil_environment(
             "未找到带图形界面的 SysConfig（需包含 sysconfig_gui.bat）；一键配置前需要手动选择或独立安装"
                 .into(),
         );
-    } else if request.sysconfig_path.trim().is_empty() && list_ccs_installations().len() > 1 {
-        // 一键配置这条路径上没有 CCS 输入框，也就没法用下拉切换，只能说清来源。
-        // 这条路径上没有 CCS 输入框，SysConfig 却是顺着自动找到的那套 CCS 挑出来的。
-        // 装了多套 CCS 时说清它来自哪里——用户要换的话直接改 SysConfig 路径即可。
+    } else if request.sysconfig_path.trim().is_empty() && ccs_installations.len() > 1 {
+        // 这条路径上没有 CCS 输入框、也就没法用下拉切换，而 SysConfig 是顺着自动找到
+        // 的那套 CCS 挑出来的。装了多套时说清它来自哪里——要换直接改 SysConfig 路径。
         if let Some(path) = sysconfig.as_ref() {
             warnings.push(format!(
                 "检测到多套 CCS，当前 SysConfig 取自 {}；如需使用其他版本，请直接指定 SysConfig 根目录。",
@@ -233,15 +233,22 @@ fn discover_sdk(selected: &str) -> Option<PathBuf> {
 /// 绝大多数人用默认值就再也检测不到 CCS——这是已知布局，深度应该由布局决定。
 const DEFAULT_ROOT_SEARCH_DEPTH: u8 = 4;
 
-fn discover_ccs(selected: &str, depth: u8) -> Option<PathBuf> {
+/// 找出该用哪套 CCS。
+///
+/// `installations` 是 [`list_ccs_installations`] 已经扫出来的结果——默认根的兜底
+/// 直接从里面挑，不再自己重扫一遍。这两者本来扫的就是同一批目录、同一个深度、
+/// 同一个判据，各扫一次等于把 `X:\ti`（底下还挂着几千个目录的 SDK）走两遍，
+/// 而这是每次点「自动检测」都要付的固定成本。
+fn discover_ccs(selected: &str, depth: u8, installations: &[CcsInstallation]) -> Option<PathBuf> {
     if !selected.is_empty() {
         if let Ok(path) = locate_ccs_server(Path::new(selected), depth) {
             return Some(path);
         }
     }
-    tool_install_roots("ti")
-        .into_iter()
-        .find_map(|path| locate_ccs_server(&path, DEFAULT_ROOT_SEARCH_DEPTH).ok())
+    // 先找到先用，不按版本挑：CCS 12 建的工程通常还得用 CCS 12 打开。
+    installations
+        .iter()
+        .find_map(|item| locate_ccs_server(Path::new(&item.path), DEFAULT_ROOT_SEARCH_DEPTH).ok())
 }
 
 /// 列出默认根下所有能识别出的 CCS 安装（按目录名排序，去重）。
@@ -522,7 +529,7 @@ fn collect_sysconfig_paths(
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
-        if !should_descend(&entry, &file_type) {
+        if !should_descend(&entry, &file_type, LinkPolicy::Follow) {
             continue;
         }
         let path = entry.path();
@@ -1303,13 +1310,15 @@ fn validate_keil_build(
 
     // UV4 退出之后日志还可能在刷盘，所以这个超时从「进程已退出」那一刻才开始算；
     // 从 spawn 就开始计时会把一次正常的、超过两分钟的大工程构建直接判成超时。
-    // UV4 的日志文件按控制台代码页写出，中文 Windows 上是 CP936。这里按「已解码出多少
-    // 字符」而不是字节偏移来切增量，否则多字节序列会被从中间切断、增量块开头出现乱码。
+    // UV4 的日志文件按控制台代码页写出，中文 Windows 上是 CP936。增量按字节偏移走，
+    // 但每次只取到最后一个换行为止，多字节序列不会被从中间切断。
     let mut deadline = None;
     let mut exit_status = None;
-    let mut emitted_chars = 0usize;
+    let mut emitted_bytes = 0usize;
     let mut idle_since = Instant::now();
     let mut hung = false;
+    // 增量累积，不每轮重解码全文。
+    let mut log = String::new();
     let log = loop {
         if context.cancelled() {
             kill_process_tree(&mut child);
@@ -1323,23 +1332,31 @@ fn validate_keil_build(
                 deadline = Some(Instant::now() + Duration::from_secs(120));
             }
         }
-        let mut current = None;
         if let Ok(bytes) = fs::read(&log_path) {
-            let text = decode_console_bytes(&bytes);
-            let decoded: Vec<char> = text.chars().collect();
-            if decoded.len() < emitted_chars {
-                emitted_chars = 0;
+            // 日志被截断或重建（不该发生，但别因此错位）时从头来过。
+            if bytes.len() < emitted_bytes {
+                emitted_bytes = 0;
+                log.clear();
             }
-            if decoded.len() > emitted_chars {
-                let chunk: String = decoded[emitted_chars..].iter().collect();
+            // 只取「新增部分里最后一个换行为止」的字节：按行切绝不会把一个多字节字符
+            // 从中间截断，这和 run_streaming_command 用的是同一个论证。剩下的半行留到
+            // 下一轮，反正 200ms 后就补上了。
+            if let Some(offset) = bytes[emitted_bytes..]
+                .iter()
+                .rposition(|byte| *byte == b'\n')
+            {
+                let end = emitted_bytes + offset + 1;
+                let chunk = decode_console_bytes(&bytes[emitted_bytes..end]);
                 context.emit(&chunk);
-                emitted_chars = decoded.len();
+                // 结束标记独占一行，一定完整落在某个 chunk 里，所以只扫新增的这段。
+                let finished = chunk.contains("Build Time Elapsed:");
+                log.push_str(&chunk);
+                emitted_bytes = end;
                 idle_since = Instant::now();
+                if finished {
+                    break log;
+                }
             }
-            if text.contains("Build Time Elapsed:") {
-                break text;
-            }
-            current = Some(text);
         }
         // 进程已经退出、收尾宽限期也过了。UV4 的早退型失败（工程打不开、设备库缺失、
         // 许可证不可用，退出码 11/12/15）只会往日志里写一行 `*** error`，永远等不到
@@ -1347,14 +1364,14 @@ fn validate_keil_build(
         // 用户只看到一句「超时」；下面那段真正的退出码 + 日志判定根本不可达。
         // 改成带着现有日志跳出，让它去给出真正的结论。
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            break current.unwrap_or_default();
+            break log;
         }
         // 进程始终不退出、日志也长时间不再增长：UV4 卡住了（例如弹了个不可见的模态框）。
         // 原先这种情况下 deadline 永远是 None，整个循环除了取消没有任何出口。
-        if exit_status.is_none() && idle_since.elapsed() >= KEIL_IDLE_TIMEOUT {
+        if exit_status.is_none() && idle_since.elapsed() >= IDLE_TIMEOUT {
             kill_process_tree(&mut child);
             hung = true;
-            break current.unwrap_or_default();
+            break log;
         }
         thread::sleep(Duration::from_millis(200));
     };
@@ -1388,9 +1405,24 @@ fn keil_log_succeeded(log: &str) -> bool {
     log.lines().any(|line| line.contains(" - 0 Error(s),"))
 }
 
-/// UV4 卡住不退出、日志也不再增长时等多久放弃。取值与 `run_streaming_command` 的
-/// `IDLE_TIMEOUT` 一致：两边都是「工具链安静太久就认为它挂了」。
-const KEIL_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+/// 工具链安静这么久就认为它挂了。UV4 的日志轮询和 `run_streaming_command` 共用
+/// 同一个值——本来就是同一条策略，分成两份只会改一处漏一处。
+const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// 收集工程源文件时跳过的目录。
+///
+/// 都是构建产物或 IDE 元数据：里面的 .c/.h 是上一次编译留下的副本，收进来只会和
+/// 真正的源码打架。Keil 和 CCS 两个方向必须用同一份清单——原先各写一份，靠一句
+/// 「与 collect_local_sources 保持一致」的注释维持不变式，那是编译器该管的事。
+const SKIPPED_DIRECTORIES: &[&str] = &[
+    ".git",
+    ".settings",
+    "Debug",
+    "Release",
+    "Objects",
+    "Listings",
+    "targetConfigs",
+];
 
 /// 构建失败时把「为什么失败」写进 summary。原先一律是「Keil 构建失败」，
 /// 而 UV4 的早退型失败根本不会在日志里留下汇总行，用户对着一份只有一行 `*** error`
@@ -1399,7 +1431,7 @@ fn keil_failure_summary(hung: bool, code: Option<i32>, log: &str) -> String {
     if hung {
         return format!(
             "Keil 构建无响应：UV4 超过 {} 分钟没有输出，已终止",
-            KEIL_IDLE_TIMEOUT.as_secs() / 60
+            IDLE_TIMEOUT.as_secs() / 60
         );
     }
     match code {
@@ -1503,7 +1535,7 @@ fn find_ccs_build_dir(root: &Path, depth: usize) -> Option<PathBuf> {
         for entry in entries.filter_map(Result::ok) {
             if entry
                 .file_type()
-                .is_ok_and(|file_type| should_descend(&entry, &file_type))
+                .is_ok_and(|file_type| should_descend(&entry, &file_type, LinkPolicy::RealDirsOnly))
             {
                 visit(&entry.path(), depth - 1, best);
             }
@@ -1643,7 +1675,6 @@ fn run_streaming_command(
     //
     // 所以按「空闲时长」超时而不是总时长：只要还在往外吐日志就一直等（大工程编译几十分钟
     // 也正常），连续这么久一个字节都没有才判定卡死并杀掉子进程。
-    const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
     // 取消是用户点一下按钮就该有反应的事，所以按这个间隔醒来查一次，而不是一觉睡到
     // IDLE_TIMEOUT——否则一个安静的构建最长要十分钟后才发现自己已经被取消了。
     const POLL_INTERVAL: Duration = Duration::from_millis(200);
@@ -1824,6 +1855,9 @@ fn copy_project_sources(
     } else {
         project_path.parent().ok_or("无法确定源工程目录")?
     };
+    // 循环不变量：.uvprojx 的位置和边界目录对整次转换是常量，在循环里算等于
+    // 每个文件重跑一次深度 3 的 DFS 加三次 canonicalize。
+    let resolver = SourceResolver::new(project_path, root, inspection.kind)?;
     let mut copied = Vec::new();
     // 跳过的文件必须被记下来。原先是 `if !source.is_file() { continue; }` 无声吞掉，
     // 只有一个文件都没复制成功时才会报错——别人发来的工程相对层级对不上时，转换
@@ -1831,6 +1865,7 @@ fn copy_project_sources(
     let mut missing = Vec::new();
     let mut outside = Vec::new();
     let mut attempted_sources = 0usize;
+    let mut missing_sources = 0usize;
     for file in &inspection.files {
         let lower = file.path.to_ascii_lowercase();
         if lower.contains("startup_") {
@@ -1848,10 +1883,13 @@ fn copy_project_sources(
         if file.file_type != "header" {
             attempted_sources += 1;
         }
-        let source = match resolve_source_file(project_path, root, &file.path, inspection.kind)? {
+        let source = match resolver.resolve(&file.path) {
             ResolvedSource::Found(path) => path,
             ResolvedSource::Missing => {
                 missing.push(file.path.clone());
+                if file.file_type != "header" {
+                    missing_sources += 1;
+                }
                 continue;
             }
             ResolvedSource::Outside(path) => {
@@ -1905,10 +1943,9 @@ fn copy_project_sources(
     //
     // 另外要求至少缺 3 个：小工程里少一个文件是常事（被注释掉的实验代码、换了名字忘了
     // 从 Group 里删），一个 3 文件的工程少 1 个就到 33%，光看比例会把它误判成灾难。
-    let missing_sources = missing
-        .iter()
-        .filter(|path| !path.to_ascii_lowercase().ends_with(".h"))
-        .count();
+    // 分子分母必须用同一个判据。原先分母按 `file_type != "header"` 数、分子按 `.h`
+    // 后缀数——`.hpp` 在分母里算头文件、在分子里算源文件，比值甚至可能大于 1。
+    // 现在两边都在循环里按 file_type 累加，见上面的 attempted_sources / missing_sources。
     if missing_sources >= 3 && missing_sources * 10 > attempted_sources * 3 {
         return Err(format!(
             "源工程里有 {missing_sources}/{attempted_sources} 个源文件无法定位，转换结果不会完整。\
@@ -2086,60 +2123,81 @@ enum ResolvedSource {
 /// `.projectspec` 的 `path`。Windows 上 `root.join("C:\\...")` 会整体替换成那个绝对
 /// 路径，`..\` 也照常上行——别人发来的工程可以借此让转换把磁盘上任意 .c/.h 收进输出，
 /// 用户再把结果打包发回去。写侧的 `safe_source_path` 只决定落盘位置，拦不住读侧。
-fn resolve_source_file(
-    selected: &Path,
-    root: &Path,
-    relative: &str,
-    kind: ProjectKind,
-) -> Result<ResolvedSource, String> {
-    // Keil 工程的相对路径是相对 .uvprojx 所在目录的，用户却可能选了它的上级目录，
-    // 所以这两个根都算合法边界。
-    let mut allowed = vec![root.to_path_buf()];
-    let mut candidates = vec![root.join(relative)];
-    if kind == ProjectKind::Keil {
-        let uvprojx = if selected.is_file() {
-            selected.to_path_buf()
-        } else {
-            find_project_file(selected, "uvprojx", 3)?.ok_or("未找到 Keil 工程文件")?
-        };
-        if let Some(parent) = uvprojx.parent() {
-            allowed.push(parent.to_path_buf());
-            candidates.push(parent.join(relative));
-            // .uvprojx 通常住在工程根下的 keil\ 子目录里，源文件放在上一层，用
-            // `..\empty.c` 引用——TI SDK 自带的样例就是这个布局。而本工具在工程根同时
-            // 存在 keil\ 和 ticlang\ 时会拒绝解析、要求用户选到更具体的子目录，于是
-            // 用户被迫选中 keil\，`..\` 就必然越界。不放行这一层的话，官方样例工程
-            // 一个都转不了（真机实测踩到）。
-            //
-            // 只放行一层：`..\empty.c` 可以，`..\..\..\secret.c` 和绝对路径仍然被挡。
-            if let Some(grandparent) = parent.parent() {
-                allowed.push(grandparent.to_path_buf());
+/// 源文件解析器：把「在哪些目录下找、越界算到哪」这些**整次转换都不变**的东西
+/// 预先算好一次。
+///
+/// 这些原本算在 `resolve_source_file` 里，也就是**每个文件**都要：在 Keil 方向重跑
+/// 一次深度 3 的 DFS 去定位 `.uvprojx`（工程里有 `Objects/` 时那是上千次 syscall），
+/// 外加三次 `canonicalize`。一个几百文件的工程要为此多付几万次目录调用。
+struct SourceResolver {
+    /// 候选目录，按优先级排列：先在工程根下找，再在 .uvprojx 所在目录下找。
+    search_roots: Vec<PathBuf>,
+    /// 允许落在其中的真实目录（已 canonicalize）。空表示不做边界检查。
+    boundaries: Vec<PathBuf>,
+}
+
+impl SourceResolver {
+    fn new(selected: &Path, root: &Path, kind: ProjectKind) -> Result<Self, String> {
+        // Keil 工程的相对路径是相对 .uvprojx 所在目录的，用户却可能选了它的上级目录，
+        // 所以这两个根都算合法边界。
+        let mut allowed = vec![root.to_path_buf()];
+        let mut search_roots = vec![root.to_path_buf()];
+        if kind == ProjectKind::Keil {
+            let uvprojx = if selected.is_file() {
+                selected.to_path_buf()
+            } else {
+                find_project_file(selected, "uvprojx", 3)?.ok_or("未找到 Keil 工程文件")?
+            };
+            if let Some(parent) = uvprojx.parent() {
+                allowed.push(parent.to_path_buf());
+                search_roots.push(parent.to_path_buf());
+                // .uvprojx 通常住在工程根下的 keil\ 子目录里，源文件放在上一层，用
+                // `..\empty.c` 引用——TI SDK 自带的样例就是这个布局。而本工具在工程根
+                // 同时存在 keil\ 和 ticlang\ 时会拒绝解析、要求用户选到更具体的子目录，
+                // 于是用户被迫选中 keil\，`..\` 就必然越界。不放行这一层的话，官方样例
+                // 工程一个都转不了（真机实测踩到）。
+                //
+                // 只放行一层：`..\empty.c` 可以，`..\..\..\secret.c` 和绝对路径仍然被挡。
+                if let Some(grandparent) = parent.parent() {
+                    allowed.push(grandparent.to_path_buf());
+                }
             }
         }
+        Ok(Self {
+            search_roots,
+            boundaries: allowed
+                .iter()
+                .filter_map(|path| path.canonicalize().ok())
+                .collect(),
+        })
     }
-    let boundaries: Vec<PathBuf> = allowed
-        .iter()
-        .filter_map(|path| path.canonicalize().ok())
-        .collect();
 
-    let mut outside = None;
-    for candidate in candidates {
-        if !candidate.is_file() {
-            continue;
+    fn resolve(&self, relative: &str) -> ResolvedSource {
+        let mut outside = None;
+        for base in &self.search_roots {
+            let candidate = base.join(relative);
+            if !candidate.is_file() {
+                continue;
+            }
+            // canonicalize 会解开 `..` 和符号链接，逃逸判断必须在解开之后做。
+            let Ok(resolved) = candidate.canonicalize() else {
+                continue;
+            };
+            if self.boundaries.is_empty()
+                || self
+                    .boundaries
+                    .iter()
+                    .any(|root| resolved.starts_with(root))
+            {
+                return ResolvedSource::Found(candidate);
+            }
+            outside.get_or_insert(resolved);
         }
-        // canonicalize 会解开 `..` 和符号链接，逃逸判断必须在解开之后做。
-        let Ok(resolved) = candidate.canonicalize() else {
-            continue;
-        };
-        if boundaries.is_empty() || boundaries.iter().any(|root| resolved.starts_with(root)) {
-            return Ok(ResolvedSource::Found(candidate));
+        match outside {
+            Some(path) => ResolvedSource::Outside(path),
+            None => ResolvedSource::Missing,
         }
-        outside.get_or_insert(resolved);
     }
-    Ok(match outside {
-        Some(path) => ResolvedSource::Outside(path),
-        None => ResolvedSource::Missing,
-    })
 }
 
 fn safe_source_path(path: &str) -> PathBuf {
@@ -2662,7 +2720,7 @@ fn inspect_keil(_path: &Path) -> Result<ProjectInspection, String> {
         warnings.push(format!(
             "该 Keil 工程有 {} 个 Target（{}），只转换第一个「{name}」；其余 Target 的源文件和配置不会带过来",
             targets.len(),
-            names.join("、"),
+            preview_list(&names),
         ));
     }
     // `.uvprojx` 的 <Groups> 里几乎只列 .c/.s，头文件通常一个都不列——Keil 靠 IncludePath
@@ -2680,7 +2738,7 @@ fn inspect_keil(_path: &Path) -> Result<ProjectInspection, String> {
     if !escaping.is_empty() {
         warnings.push(format!(
             "以下 include 目录在工程目录之外，未随工程复制，转换后可能需要在 CCS 中手动补充（属于 MSPM0 SDK 的可忽略）：{}",
-            escaping.join("、")
+            preview_list(&escaping)
         ));
     }
     if let Some(libraries) = element_text(&xml, "Misc") {
@@ -2760,15 +2818,6 @@ fn collect_keil_headers(root: &Path, existing: &[ProjectFile]) -> Result<Vec<Pro
         taken: &mut BTreeSet<String>,
         found: &mut Vec<ProjectFile>,
     ) -> Result<(), String> {
-        const SKIPPED: &[&str] = &[
-            ".git",
-            ".settings",
-            "Debug",
-            "Release",
-            "Objects",
-            "Listings",
-            "targetConfigs",
-        ];
         // 读不动的子目录（权限、被占用）不该让整次解析失败：跳过它继续走。
         let Ok(entries) = fs::read_dir(current) else {
             return Ok(());
@@ -2779,8 +2828,8 @@ fn collect_keil_headers(root: &Path, existing: &[ProjectFile]) -> Result<Vec<Pro
             let Ok(file_type) = entry.file_type() else {
                 continue;
             };
-            if should_descend(&entry, &file_type) {
-                if !SKIPPED.contains(&entry.file_name().to_string_lossy().as_ref()) {
+            if should_descend(&entry, &file_type, LinkPolicy::Follow) {
+                if !SKIPPED_DIRECTORIES.contains(&entry.file_name().to_string_lossy().as_ref()) {
                     visit(root, &path, taken, found)?;
                 }
                 continue;
@@ -2984,15 +3033,6 @@ fn collect_local_sources(
     excluded_sources: &[String],
     files: &mut Vec<ProjectFile>,
 ) -> Result<(), String> {
-    const SKIPPED: &[&str] = &[
-        ".git",
-        ".settings",
-        "Debug",
-        "Release",
-        "Objects",
-        "Listings",
-        "targetConfigs",
-    ];
     for entry in fs::read_dir(current).map_err(|error| error.to_string())? {
         let entry = entry.map_err(|error| error.to_string())?;
         let file_type = entry.file_type().map_err(|error| error.to_string())?;
@@ -3002,8 +3042,8 @@ fn collect_local_sources(
             .unwrap_or(&entry.path())
             .to_string_lossy()
             .replace('\\', "/");
-        if should_descend(&entry, &file_type) {
-            if !SKIPPED.contains(&entry.file_name().to_string_lossy().as_ref()) {
+        if should_descend(&entry, &file_type, LinkPolicy::Follow) {
+            if !SKIPPED_DIRECTORIES.contains(&entry.file_name().to_string_lossy().as_ref()) {
                 collect_local_sources(root, &entry.path(), excluded_sources, files)?;
             }
             continue;
@@ -3288,17 +3328,7 @@ pub fn detect_project(path: &Path) -> Result<ProjectKind, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, time::SystemTime};
-
-    fn temp_dir(name: &str) -> std::path::PathBuf {
-        let id = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("ti-toolbox-{name}-{id}"));
-        fs::create_dir_all(&path).unwrap();
-        path
-    }
+    use std::fs;
 
     /// 测试用的临时目录守卫：断言失败提前 panic 时也会把目录带走。
     ///
@@ -3310,7 +3340,10 @@ mod tests {
 
     impl TempDir {
         fn new(name: &str) -> Self {
-            Self(temp_dir(name))
+            // 复用生产代码里的 unique_temp_dir，别再写一份同样的纳秒 id 拼接。
+            let path = unique_temp_dir(name);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
         }
     }
 
@@ -4535,8 +4568,14 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
         let file_type = entry.file_type().unwrap();
         assert!(!file_type.is_dir(), "junction 的 file_type 不该是 dir");
         assert!(
-            should_descend(&entry, &file_type),
-            "should_descend 必须跟进去"
+            should_descend(&entry, &file_type, LinkPolicy::Follow),
+            "Follow 策略下必须跟进去"
+        );
+        // 另一半同样重要：find_ccs_build_dir 刻意不跟链接（工程里常有指向 SDK 的
+        // 链接，跟下去等于顺手把半个 C:\ti 走一遍），这条策略不能被「统一判据」抹掉。
+        assert!(
+            !should_descend(&entry, &file_type, LinkPolicy::RealDirsOnly),
+            "RealDirsOnly 策略下不该跟进链接"
         );
 
         // 全目录遍历（CCS 方向收源文件走的就是这条）要能看到链接后面的文件。

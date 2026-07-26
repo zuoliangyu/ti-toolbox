@@ -87,10 +87,21 @@ export function sourceToolAvailable(
  *
  * 顺序就是界面上提示给用户的顺序，从「最基础的还没做」排到「最后一步」。
  */
+/**
+ * 源工程是否已经通过构建验证。
+ *
+ * 「路径非空」这个前提不能省：`projectPath` 和 `validatedPath` 初始都是空串，
+ * 直接比相等会把「什么都还没做」判成「已验证」。
+ */
+export function isValidated(state: ConversionState): boolean {
+  return Boolean(state.projectPath) && state.validatedPath === state.projectPath;
+}
+
 export function missingRequirements(state: ConversionState): string[] {
-  const { inspection, environment, projectPath, validatedPath, validationFailed, outputPath } = state;
+  const { inspection, environment, outputPath } = state;
   const isCcs = inspection?.kind === "ccs";
-  const validated = Boolean(projectPath) && validatedPath === projectPath;
+  const validated = isValidated(state);
+  const validationFailed = state.validationFailed;
   return [
     !inspection && "源工程",
     inspection && !environment?.sdkPath && "MSPM0 SDK",
@@ -108,7 +119,7 @@ export function missingRequirements(state: ConversionState): string[] {
 export function conversionCaption(state: ConversionState): string {
   const missing = missingRequirements(state);
   if (missing.length) return `还需设置：${missing.join("、")}`;
-  return Boolean(state.projectPath) && state.validatedPath === state.projectPath
+  return isValidated(state)
     ? "源工程验证通过，可以开始转换"
     : "可以转换，建议先执行构建验证";
 }
