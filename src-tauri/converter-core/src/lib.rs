@@ -1815,6 +1815,10 @@ pub fn convert_project(request: &ConversionRequest) -> Result<ConversionReport, 
     dedup(&mut generated_files);
     warnings.splice(0..0, inspection.warnings.clone());
     if output_path.exists() {
+        // 必须是 remove_dir 而不是 remove_dir_all：这里要腾出的只可能是一个空目录
+        // （非空的在 ensure_output_available 就被挡了）。用 remove_dir_all 的话，万一
+        // 那道检查被改坏、或者用户在检查之后往目录里放了东西，就会静默删光用户的内容。
+        // 保持「只删得动空目录」，让这一步在意外情况下如实报错，是有意为之的第二道防线。
         fs::remove_dir(output_path).map_err(|error| format!("无法使用空输出目录：{error}"))?;
     }
     fs::rename(&staging_dir, output_path).map_err(|error| format!("无法完成输出：{error}"))?;
@@ -3255,9 +3259,57 @@ mod tests {
         path
     }
 
+    /// 造一棵最小的合成 SDK，只包含 `convert_project` 真正会读的那几个文件。
+    ///
+    /// 真实 SDK 有 2 GB，不可能入库，于是 Keil→CCS 这条主链路——
+    /// `ensure_output_available` / `staging_path` / `ScopedDir` / `copy_project_sources`
+    /// / `generate_ccs` / 改名交付——在 CI 里一行都没被执行过。合成 SDK 让这条链路
+    /// 可以在几毫秒内跑完整遍，代价只是一个 .projectspec 模板。
+    fn synthetic_sdk(root: &Path, device: &str) -> PathBuf {
+        let sdk = root.join("mspm0_sdk_synthetic");
+        fs::create_dir_all(sdk.join(".metadata")).unwrap();
+        fs::write(
+            sdk.join(".metadata/product.json"),
+            r#"{"name":"mspm0_sdk","version":"2.10.00.04"}"#,
+        )
+        .unwrap();
+        // generate_ccs 从 <template_root>/ticlang 下找唯一的 .projectspec 当模板。
+        let template = sdk
+            .join("examples/nortos")
+            .join(format!("LP_{device}"))
+            .join("driverlib/empty/ticlang");
+        fs::create_dir_all(&template).unwrap();
+        fs::write(
+            template.join("empty_LP_MSPM0G3507_nortos_ticlang.projectspec"),
+            r#"<projectSpec><project title="empty" name="empty" device="MSPM0G3507" compilerBuildOptions="-mcpu=cortex-m0plus"><file path="main.c" openOnCreate="true"/></project></projectSpec>"#,
+        )
+        .unwrap();
+        sdk
+    }
+
+    /// 造一个最小的 Keil 工程：一个 .uvprojx、一个被 Group 列出的 .c，
+    /// 外加一个只存在于磁盘上、Group 里不列的头文件。
+    fn synthetic_keil_project(root: &Path) -> PathBuf {
+        let project = root.join("keil_project");
+        fs::create_dir_all(project.join("inc")).unwrap();
+        fs::write(
+            project.join("main.c"),
+            "#include \"app.h\"\nint main(void) { return 0; }\n",
+        )
+        .unwrap();
+        fs::write(project.join("inc/app.h"), "#pragma once\n").unwrap();
+        fs::write(
+            project.join("Blinky.uvprojx"),
+            r#"<Project><Targets><Target><TargetName>Blinky</TargetName><TargetOption><TargetCommonOption><Device>MSPM0G3507</Device></TargetCommonOption><TargetArmAds><Cads><VariousControls><Define>APP_DEBUG</Define><IncludePath>.;inc</IncludePath></VariousControls></Cads></TargetArmAds></TargetOption><Groups><Group><GroupName>App</GroupName><Files><File><FileName>main.c</FileName><FileType>1</FileType><FilePath>main.c</FilePath></File></Files></Group></Groups></Target></Targets></Project>"#,
+        )
+        .unwrap();
+        project
+    }
+
     /// 端到端转换测试需要真实的 MSPM0 SDK（约 2 GB）、DFP pack 和样例工程。
     /// 这些体积过大不适合入库，所以相关测试标了 `#[ignore]`，路径改由环境变量提供。
     ///
+    /// 只需要覆盖转换主链路时用 [`synthetic_sdk`]，那条不带 `#[ignore]`、CI 会跑。
     /// 本地运行方式见 CONTRIBUTING.md「端到端测试」一节。
     fn fixture(var: &str) -> String {
         match std::env::var(var) {
@@ -3948,6 +4000,102 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
                 "{input:?} 的结果里仍残留可逃逸的组件：{result:?}"
             );
         }
+    }
+
+    /// 转换主链路的守门测试，**不带 `#[ignore]`，CI 每次都会跑**。
+    ///
+    /// 三个真实 SDK 的端到端用例全是 `#[ignore]`，于是 `ensure_output_available` /
+    /// `staging_path` / `ScopedDir` / `copy_project_sources` / `generate_ccs` / 改名交付
+    /// 这一整条链路在 CI 里一行都没执行过——有人把 `fs::remove_dir` 改成
+    /// `remove_dir_all`（绕过「输出目录必须为空」的保护、删掉用户已有内容），
+    /// 三个 job 依然全绿。用合成 SDK 把这条链路钉住。
+    #[test]
+    fn converts_a_keil_project_against_a_synthetic_sdk() {
+        let root = temp_dir("e2e-keil-to-ccs");
+        let sdk = synthetic_sdk(&root, "MSPM0G3507");
+        let project = synthetic_keil_project(&root);
+        let output = root.join("output");
+
+        let report = convert_project(&ConversionRequest {
+            project_path: project.to_string_lossy().into_owned(),
+            sdk_path: sdk.to_string_lossy().into_owned(),
+            pack_path: String::new(),
+            sysconfig_path: String::new(),
+            output_path: output.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+
+        assert_eq!(report.source_kind, ProjectKind::Keil);
+        assert_eq!(report.target_kind, ProjectKind::Ccs);
+        assert_eq!(report.device, "MSPM0G3507");
+
+        // 源文件落地。
+        assert!(output.join("src/main.c").is_file(), "主源文件没有落地");
+        // 头文件也要落地：Group 里根本没列它，靠 collect_keil_headers 补扫。
+        assert!(
+            output.join("src/inc/app.h").is_file(),
+            "Group 未列出的头文件没有被复制，转出的工程会编译不过"
+        );
+        // 生成了 .projectspec，且 -I 覆盖到头文件所在目录。
+        let projectspec = report
+            .generated_files
+            .iter()
+            .find(|path| path.ends_with(".projectspec"))
+            .expect("没有生成 .projectspec");
+        let text = fs::read_to_string(output.join(projectspec)).unwrap();
+        assert!(
+            text.contains("-I${PROJECT_ROOT}/src/inc"),
+            "头文件目录没有进 include path：{text}"
+        );
+        assert!(text.contains("-DAPP_DEBUG"), "宏定义没有带过去：{text}");
+
+        // 暂存目录必须已经改名交付，不能留在输出目录旁边。
+        let leftovers: Vec<String> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("ti-toolbox-"))
+            .collect();
+        assert!(leftovers.is_empty(), "暂存目录残留：{leftovers:?}");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 「不覆盖用户已有内容」是这个工具对外承诺过的安全属性，必须有测试钉住。
+    #[test]
+    fn refuses_to_convert_into_a_non_empty_directory_and_leaves_nothing_behind() {
+        let root = temp_dir("e2e-non-empty-output");
+        let sdk = synthetic_sdk(&root, "MSPM0G3507");
+        let project = synthetic_keil_project(&root);
+        let output = root.join("output");
+        fs::create_dir_all(&output).unwrap();
+        fs::write(output.join("important.txt"), "别删我").unwrap();
+
+        let error = convert_project(&ConversionRequest {
+            project_path: project.to_string_lossy().into_owned(),
+            sdk_path: sdk.to_string_lossy().into_owned(),
+            pack_path: String::new(),
+            sysconfig_path: String::new(),
+            output_path: output.to_string_lossy().into_owned(),
+        })
+        .unwrap_err();
+
+        assert!(error.contains("必须为空"), "{error}");
+        // 用户原有的文件一个字节都不能动。
+        assert_eq!(
+            fs::read_to_string(output.join("important.txt")).unwrap(),
+            "别删我"
+        );
+        // 失败路径也不能把暂存目录留在盘上。
+        let leftovers: Vec<String> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("ti-toolbox-"))
+            .collect();
+        assert!(leftovers.is_empty(), "失败后暂存目录残留：{leftovers:?}");
+
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
