@@ -636,6 +636,31 @@ fn reg_command() -> Command {
     console_command(system32("reg.exe"))
 }
 
+/// 结束一个子进程**连同它派生的整棵进程树**。
+///
+/// `Child::kill` 在 Windows 上是 TerminateProcess，只结束目标进程本身。而这里拉起的
+/// 都是「壳」：eclipsec 会派生 armcl.exe，gmake 会派生一串编译器进程。只杀壳的话，
+/// 编译器还活着、还占着 `%TEMP%\ti-toolbox-ccs-validation-<id>` 里的文件，随后
+/// `ScopedDir::drop` 的 remove_dir_all 会静默失败，残留要等 24 小时后才被清掉。
+///
+/// 用 `taskkill /T /F` 按 PID 连带子进程一起结束；它不可用或失败时退回 `Child::kill`，
+/// 至少保证壳一定会死。两种路径之后都要 `wait` 一次回收句柄。
+fn kill_process_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        let killed = console_command(system32("taskkill.exe"))
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if killed {
+            let _ = child.wait();
+            return;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn query_registry_string(key: &str, value: &str) -> Option<String> {
     let output = reg_command()
         .args(["query", key, "/v", value])
@@ -1438,8 +1463,7 @@ fn validate_keil_build(
     let mut hung = false;
     let log = loop {
         if context.cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_process_tree(&mut child);
             return Err(BUILD_CANCELLED.into());
         }
         if exit_status.is_none() {
@@ -1479,8 +1503,7 @@ fn validate_keil_build(
         // 进程始终不退出、日志也长时间不再增长：UV4 卡住了（例如弹了个不可见的模态框）。
         // 原先这种情况下 deadline 永远是 None，整个循环除了取消没有任何出口。
         if exit_status.is_none() && idle_since.elapsed() >= KEIL_IDLE_TIMEOUT {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_process_tree(&mut child);
             hung = true;
             break current.unwrap_or_default();
         }
@@ -1836,8 +1859,7 @@ fn run_streaming_command(
     let mut idle_since = Instant::now();
     loop {
         if context.cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_process_tree(&mut child);
             return Err(BUILD_CANCELLED.into());
         }
         match receiver.recv_timeout(POLL_INTERVAL) {
@@ -1857,8 +1879,7 @@ fn run_streaming_command(
             // 两个转发线程都退出了，说明 stdout/stderr 都已经关闭。
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) if idle_since.elapsed() >= IDLE_TIMEOUT => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_process_tree(&mut child);
                 return Err(format!(
                     "构建进程已经 {} 分钟没有任何输出，判定为卡死并已强制结束",
                     IDLE_TIMEOUT.as_secs() / 60
@@ -5194,6 +5215,88 @@ Build Time Elapsed: 00:00:01"#
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "子进程没有被真正结束"
+        );
+    }
+
+    /// 取消时必须连带结束**孙进程**。
+    ///
+    /// 这里拉起的都是「壳」：eclipsec 派生 armcl.exe，gmake 派生一串编译器进程。
+    /// `Child::kill` 在 Windows 上是 TerminateProcess，只结束壳本身——编译器还活着、
+    /// 还占着 `%TEMP%\ti-toolbox-ccs-validation-<id>` 里的文件，随后 ScopedDir::drop
+    /// 的 remove_dir_all 会静默失败，残留要等 24 小时后才被扫掉。
+    #[test]
+    #[cfg(windows)]
+    fn cancelling_kills_the_whole_process_tree() {
+        // 直接测 kill_process_tree 本身，不绕 run_streaming_command：后者的退出时机
+        // 取决于管道 EOF，而 cmd 把 ping 的输出重定向到文件之后管道立刻就空了，
+        // 会在取消生效之前就正常返回，测不到想测的东西。
+        //
+        // cmd 把 ping 的输出重定向进 marker，ping 跑一分钟期间这个文件一直被占用。
+        // 用「文件能不能删掉」当探针：孙进程活着就删不掉，被连带杀掉之后才能删。
+        let dir = temp_dir("kill-tree");
+        let marker = dir.join("grandchild.txt");
+        let marker_arg = marker.to_string_lossy().into_owned();
+
+        // `>` 重定向必须由 cmd 自己解析，所以整条命令要作为**原始命令行**交过去。
+        // 用 `.args(["/c", "ping ... > \"路径\""])` 不行：Rust 会按 Windows 规则给这个
+        // 参数加引号转义，cmd 拿到的是一个被引号包住的整体，重定向失效、直接退出码 1
+        // ——文件根本不会被创建，探测循环只能空等到超时（这个坑实测踩过）。
+        let mut command = console_command(system32("cmd.exe"));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.raw_arg(format!("/c ping -n 60 127.0.0.1 > \"{marker_arg}\""));
+        }
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        // 必须等孙进程真正起来并占住探针文件再动手，否则杀得太快、文件还不存在，
+        // 这条测试会「通过」得毫无意义——第一版就是这么写的，注入回归也照样绿。
+        //
+        // 探测只能用**只读**方式：拿 remove_file 去试探会在文件刚建好、还没被锁住的
+        // 那一瞬间真的把它删掉，之后 ping 一直写向一个已被删除的句柄，文件再也不出现，
+        // 循环就永远等不到「就绪」。用「以独占方式打开」来判断是否被占用。
+        let locked = |path: &Path| {
+            path.exists()
+                && fs::OpenOptions::new()
+                    .write(true)
+                    .truncate(false)
+                    .open(path)
+                    .is_err()
+        };
+        let mut ready = false;
+        for _ in 0..200 {
+            if locked(&marker) {
+                ready = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        if !ready {
+            kill_process_tree(&mut child);
+            let _ = fs::remove_dir_all(&dir);
+            panic!("孙进程没跑起来占住文件，这条测试就没有意义");
+        }
+
+        kill_process_tree(&mut child);
+
+        // 删得掉就说明没有进程再占着它，即孙进程确实被连带结束了。
+        let mut removable = false;
+        for _ in 0..40 {
+            if fs::remove_file(&marker).is_ok() {
+                removable = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            removable,
+            "孙进程仍占着 {}，说明只杀了壳进程",
+            marker.display()
         );
     }
 }
