@@ -185,7 +185,7 @@ app.innerHTML = `
                   <option value="in-place">原工程直接构建（更新 Debug/SysConfig）</option>
                 </select>
               </label>
-              <p><strong class="build-recommendation">CCS → Keil 必须通过严格验证</strong>；Keil → CCS 可按需验证。</p>
+              <p><strong class="build-recommendation">CCS → Keil 必须通过严格验证</strong>；Keil → CCS 可按需验证。<br />这个选项只对 CCS 工程有效：Keil 验证由 UV4 在源工程目录内直接构建，开始前会再次确认。</p>
             </div>
             <div class="inspection empty" id="inspection">请先选择工程，工具会自动识别转换方向。</div>
           </section>
@@ -924,17 +924,25 @@ async function inspectProject(): Promise<void> {
 async function validateSourceProject(): Promise<void> {
   if (!inspection || !sourceToolAvailable()) return;
   const ccsInPlace = ccsBuildMode.value === "in-place";
-  if (
-    inspection.kind === "ccs" &&
-    ccsInPlace &&
-    !(await askUser("原工程直接构建会执行 CCS Clean + Full Build，并更新源工程的 Debug、SysConfig 等构建产物。是否继续？", {
-      title: "确认在原工程上构建",
-      kind: "warning",
-      okLabel: "继续构建",
-      cancelLabel: "取消",
-    }))
-  ) {
-    return;
+  // Keil 没有临时副本这一档：UV4 直接在源工程里构建，会写 Objects/Listings，还会在工程
+  // 目录留下 ti-toolbox-keil-build.log。原先只有 CCS in-place 会弹确认，Keil 路径悄无声息，
+  // 而下拉框那时还灰着显示「临时目录验证（推荐，不修改原工程）」，和实际行为正好相反。
+  const buildsInPlace = inspection.kind === "keil" || ccsInPlace;
+  if (buildsInPlace) {
+    const message =
+      inspection.kind === "keil"
+        ? "Keil 构建验证会调用 UV4 在源工程目录内直接构建，写入 Objects、Listings 等构建产物，并留下一个构建日志文件。是否继续？"
+        : "原工程直接构建会执行 CCS Clean + Full Build，并更新源工程的 Debug、SysConfig 等构建产物。是否继续？";
+    if (
+      !(await askUser(message, {
+        title: "确认在原工程上构建",
+        kind: "warning",
+        okLabel: "继续构建",
+        cancelLabel: "取消",
+      }))
+    ) {
+      return;
+    }
   }
   // 上一轮验证留下的临时副本要先删掉：下面会用新的 cleanupPath 覆盖 sourceCleanupPath，
   // 旧路径一旦被覆盖就再没人认领它了，连着验证几次就在 %TEMP% 里堆一串工程副本。
