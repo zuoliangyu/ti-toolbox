@@ -1094,9 +1094,9 @@ fn validate_ccs_build(
             ],
             context,
         )?;
-        let normal_success = clean.status.success() && full.status.success();
         let mut log = format!("{}\n{}", clean.log, full.log);
-        let normal_success = normal_success && ccs_reported_no_errors(&log);
+        let normal_success =
+            ccs_normal_build_succeeded(clean.status.success(), full.status.success(), &full.log);
         if !normal_success {
             return Ok(BuildValidationReport {
                 success: false,
@@ -1152,6 +1152,17 @@ fn validate_ccs_build(
         temp.keep();
     }
     result
+}
+
+/// Clean + Full Build 两步跑完之后的成败判定。
+///
+/// 汇总行**只能**在 full build 自己的日志里找。clean 步骤也会打印一行
+/// `0 out of N projects have errors`，所以把 `clean.log` 和 `full.log` 拼起来再交给
+/// [`ccs_reported_no_errors`] 扫描，clean 的那一行会永远命中、full 里真正的错误汇总
+/// 被整个盖掉，这条检查就完全失效——而加它的前提正是「eclipsec 构建失败时仍可能返回 0」。
+/// clean 步骤本身只看退出码：它是否打印汇总行没有验证过，强行要求会把正常构建判成失败。
+fn ccs_normal_build_succeeded(clean_ok: bool, full_ok: bool, full_log: &str) -> bool {
+    clean_ok && full_ok && ccs_reported_no_errors(full_log)
 }
 
 /// CCS 在构建收尾时会打印 `N out of M projects have errors`。
@@ -1316,9 +1327,13 @@ fn validate_keil_build(
 
     // UV4 退出之后日志还可能在刷盘，所以这个超时从「进程已退出」那一刻才开始算；
     // 从 spawn 就开始计时会把一次正常的、超过两分钟的大工程构建直接判成超时。
+    // UV4 的日志文件按控制台代码页写出，中文 Windows 上是 CP936。这里按「已解码出多少
+    // 字符」而不是字节偏移来切增量，否则多字节序列会被从中间切断、增量块开头出现乱码。
     let mut deadline = None;
     let mut exit_status = None;
-    let mut emitted = 0;
+    let mut emitted_chars = 0usize;
+    let mut idle_since = Instant::now();
+    let mut hung = false;
     let log = loop {
         if context.cancelled() {
             let _ = child.kill();
@@ -1333,22 +1348,39 @@ fn validate_keil_build(
                 deadline = Some(Instant::now() + Duration::from_secs(120));
             }
         }
+        let mut current = None;
         if let Ok(bytes) = fs::read(&log_path) {
-            if bytes.len() < emitted {
-                emitted = 0;
+            let text = decode_console_bytes(&bytes);
+            let decoded: Vec<char> = text.chars().collect();
+            if decoded.len() < emitted_chars {
+                emitted_chars = 0;
             }
-            if bytes.len() > emitted {
-                let chunk = String::from_utf8_lossy(&bytes[emitted..]);
+            if decoded.len() > emitted_chars {
+                let chunk: String = decoded[emitted_chars..].iter().collect();
                 context.emit(&chunk);
-                emitted = bytes.len();
+                emitted_chars = decoded.len();
+                idle_since = Instant::now();
             }
-            let log = String::from_utf8_lossy(&bytes).into_owned();
-            if log.contains("Build Time Elapsed:") {
-                break log;
+            if text.contains("Build Time Elapsed:") {
+                break text;
             }
+            current = Some(text);
         }
+        // 进程已经退出、收尾宽限期也过了。UV4 的早退型失败（工程打不开、设备库缺失、
+        // 许可证不可用，退出码 11/12/15）只会往日志里写一行 `*** error`，永远等不到
+        // "Build Time Elapsed:"。原先在这里返回 Err，把已经读到的日志和退出码一起丢掉，
+        // 用户只看到一句「超时」；下面那段真正的退出码 + 日志判定根本不可达。
+        // 改成带着现有日志跳出，让它去给出真正的结论。
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return Err("等待 Keil 构建日志超时".into());
+            break current.unwrap_or_default();
+        }
+        // 进程始终不退出、日志也长时间不再增长：UV4 卡住了（例如弹了个不可见的模态框）。
+        // 原先这种情况下 deadline 永远是 None，整个循环除了取消没有任何出口。
+        if exit_status.is_none() && idle_since.elapsed() >= KEIL_IDLE_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            hung = true;
+            break current.unwrap_or_default();
         }
         thread::sleep(Duration::from_millis(200));
     };
@@ -1363,13 +1395,13 @@ fn validate_keil_build(
     // （2 错误、3 致命错误、11/12/15 打不开工程或设备库等）。
     // 日志里的 " - 0 Error(s)," 只说明「某个 target 的汇总行报了 0 个错误」，
     // 许可证不可用、工程打不开这类问题压根不会写成那种形状，所以两边都要看。
-    let success = status.code().is_some_and(|code| code <= 1) && keil_log_succeeded(&log);
+    let success = !hung && status.code().is_some_and(|code| code <= 1) && keil_log_succeeded(&log);
     Ok(BuildValidationReport {
         success,
         summary: if success {
             "Keil 构建通过".into()
         } else {
-            "Keil 构建失败".into()
+            keil_failure_summary(hung, status.code(), &log)
         },
         log,
         log_path: Some(log_path.to_string_lossy().into_owned()),
@@ -1380,6 +1412,40 @@ fn validate_keil_build(
 
 fn keil_log_succeeded(log: &str) -> bool {
     log.lines().any(|line| line.contains(" - 0 Error(s),"))
+}
+
+/// UV4 卡住不退出、日志也不再增长时等多久放弃。取值与 `run_streaming_command` 的
+/// `IDLE_TIMEOUT` 一致：两边都是「工具链安静太久就认为它挂了」。
+const KEIL_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// 构建失败时把「为什么失败」写进 summary。原先一律是「Keil 构建失败」，
+/// 而 UV4 的早退型失败根本不会在日志里留下汇总行，用户对着一份只有一行 `*** error`
+/// 的日志和一句「失败」无从下手。
+fn keil_failure_summary(hung: bool, code: Option<i32>, log: &str) -> String {
+    if hung {
+        return format!(
+            "Keil 构建无响应：UV4 超过 {} 分钟没有输出，已终止",
+            KEIL_IDLE_TIMEOUT.as_secs() / 60
+        );
+    }
+    match code {
+        // UV4 -b 的退出码：0 = 无错误无警告，1 = 只有警告，>= 2 一律代表出错。
+        // 11/12/15 这一档在日志里通常只有一行 `*** error`，连 target 汇总行都没有。
+        Some(code @ 2..=3) => format!("Keil 构建失败：编译或链接报错（UV4 退出码 {code}）"),
+        Some(code @ (11 | 12 | 15)) => format!(
+            "Keil 无法打开工程或缺少设备支持包（UV4 退出码 {code}）：请确认已安装对应的 DFP，并能在 Keil 中手动打开该工程"
+        ),
+        Some(code) if code > 1 => {
+            if keil_log_succeeded(log) {
+                format!("Keil 报告 0 个错误，但 UV4 以退出码 {code} 结束")
+            } else {
+                format!("Keil 构建失败：UV4 退出码 {code}")
+            }
+        }
+        // 退出码 <= 1 却走到这里，只可能是日志里没有 " - 0 Error(s)," 汇总行。
+        Some(_) => "Keil 构建失败：日志中没有成功汇总行".into(),
+        None => "Keil 构建进程被外部信号终止".into(),
+    }
 }
 
 fn locate_ccs_server(selected: &Path, search_depth: u8) -> Result<PathBuf, String> {
@@ -2544,6 +2610,24 @@ fn inspect_keil(_path: &Path) -> Result<ProjectInspection, String> {
     let mut files = Vec::new();
     collect_keil_groups(&xml, &uvprojx, selected_root, &mut files);
     let mut warnings = Vec::new();
+    // `.uvprojx` 的 <Groups> 里几乎只列 .c/.s，头文件通常一个都不列——Keil 靠 IncludePath
+    // 找它们。而 copy_project_sources 只复制清单里的条目，于是转出来的 CCS 工程里一个
+    // 头文件都没有，导入后满屏 "could not open source file"，转换本身却报「成功」。
+    // CCS 方向的 collect_local_sources 一直是全目录遍历，这里把两个方向对齐。
+    let headers = collect_keil_headers(selected_root, &files)?;
+    if !headers.is_empty() {
+        files.extend(headers);
+    }
+    // 工程目录之外的 include 目录（`..\common\inc` 这类共享代码）不会被复制进输出，
+    // generate_ccs 也只会为已复制文件的父目录生成 -I，所以这些目录在转换后必然丢失。
+    // SDK 自己的 include 由模板负责，不在此列，但两者从路径上分不开，提示里说明一下。
+    let escaping = escaping_include_paths(selected_root, &include_paths);
+    if !escaping.is_empty() {
+        warnings.push(format!(
+            "以下 include 目录在工程目录之外，未随工程复制，转换后可能需要在 CCS 中手动补充（属于 MSPM0 SDK 的可忽略）：{}",
+            escaping.join("、")
+        ));
+    }
     if let Some(libraries) = element_text(&xml, "Misc") {
         if libraries.contains(".a") {
             warnings
@@ -2560,6 +2644,123 @@ fn inspect_keil(_path: &Path) -> Result<ProjectInspection, String> {
         defines,
         warnings,
     })
+}
+
+/// 挑出落在工程目录之外的 include 目录。
+///
+/// 纯按路径成分判断，不碰文件系统：绝对路径（含盘符、UNC）一律算外部；相对路径逐段
+/// 累加深度，`..` 把深度减到负数就说明爬出了工程根。Keil 的 `$PROJ_DIR$` 这类变量
+/// 展开后仍指向工程内，按普通目录名处理即可，不会误报。
+fn escaping_include_paths(root: &Path, include_paths: &[String]) -> Vec<String> {
+    let mut escaping = Vec::new();
+    for raw in include_paths {
+        let value = raw.trim();
+        if value.is_empty() {
+            continue;
+        }
+        let candidate = Path::new(value);
+        let mut depth = 0i32;
+        let mut outside = false;
+        for component in candidate.components() {
+            match component {
+                Component::Prefix(_) | Component::RootDir => {
+                    outside = true;
+                    break;
+                }
+                Component::ParentDir => {
+                    depth -= 1;
+                    if depth < 0 {
+                        outside = true;
+                        break;
+                    }
+                }
+                Component::CurDir => {}
+                Component::Normal(_) => depth += 1,
+            }
+        }
+        if !outside {
+            continue;
+        }
+        // 指向工程目录内部的绝对路径不算逃逸（用户把工程放在哪都可能写绝对路径）。
+        if let (Ok(resolved), Ok(root)) = (candidate.canonicalize(), root.canonicalize()) {
+            if resolved.starts_with(&root) {
+                continue;
+            }
+        }
+        escaping.push(value.to_string());
+    }
+    dedup(&mut escaping);
+    escaping
+}
+
+/// 扫工程目录收头文件，补上 `.uvprojx` 的 `<Groups>` 不列头文件造成的缺口。
+///
+/// 只收 `source_type` 认成 `header` 的扩展名，且跳过已经在清单里的路径（Group 里偶尔
+/// 确实会列几个 .h）。跳过的目录与 CCS 方向的 [`collect_local_sources`] 保持一致：
+/// 构建产物目录里的头文件是上一次编译留下的副本，收进来只会和源码打架。
+fn collect_keil_headers(root: &Path, existing: &[ProjectFile]) -> Result<Vec<ProjectFile>, String> {
+    fn visit(
+        root: &Path,
+        current: &Path,
+        taken: &mut BTreeSet<String>,
+        found: &mut Vec<ProjectFile>,
+    ) -> Result<(), String> {
+        const SKIPPED: &[&str] = &[
+            ".git",
+            ".settings",
+            "Debug",
+            "Release",
+            "Objects",
+            "Listings",
+            "targetConfigs",
+        ];
+        // 读不动的子目录（权限、被占用）不该让整次解析失败：跳过它继续走。
+        let Ok(entries) = fs::read_dir(current) else {
+            return Ok(());
+        };
+        for entry in entries {
+            let entry = entry.map_err(|error| error.to_string())?;
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                if !SKIPPED.contains(&entry.file_name().to_string_lossy().as_ref()) {
+                    visit(root, &path, taken, found)?;
+                }
+                continue;
+            }
+            if source_type(&path) != Some("header") {
+                continue;
+            }
+            let relative = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            // Windows 路径不区分大小写，去重也得跟着不区分，否则同一个头文件会被
+            // 收两次、在 CCS 工程里生成两个 <file> 节点。
+            if !taken.insert(relative.to_ascii_lowercase()) {
+                continue;
+            }
+            found.push(ProjectFile {
+                path: relative,
+                group: source_group("header").into(),
+                file_type: "header".into(),
+            });
+        }
+        Ok(())
+    }
+
+    let mut taken: BTreeSet<String> = existing
+        .iter()
+        .map(|file| file.path.replace('\\', "/").to_ascii_lowercase())
+        .collect();
+    let mut found = Vec::new();
+    visit(root, root, &mut taken, &mut found)?;
+    // 目录遍历顺序在不同文件系统上不保证一致，排序让转换结果可复现。
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(found)
 }
 
 fn collect_keil_groups(
@@ -3098,6 +3299,80 @@ mod tests {
         }
     }
 
+    /// 回归：判定曾经扫的是 `clean.log` 和 `full.log` 拼起来的整份日志。
+    /// clean 步骤自己会打印一行 `0 out of N projects have errors`，于是 any() 永远命中，
+    /// full build 里真正的错误汇总被完全盖住——这条检查等于没有。
+    #[test]
+    fn judges_the_ccs_build_from_the_full_build_log_alone() {
+        let clean_log = "**** Clean-only build ****\n0 out of 1 projects have errors\n";
+        let failing_full_log = "**** Build of configuration Debug ****\n\
+             ../main.c:12:3: error: 'foo' undeclared\n\
+             1 out of 1 projects have errors\n";
+
+        // 前提：拼接后的日志确实会被误判为「无错误」，这正是当初的 bug。
+        let concatenated = format!("{clean_log}\n{failing_full_log}");
+        assert!(
+            ccs_reported_no_errors(&concatenated),
+            "拼接日志里 clean 的汇总行会命中，所以绝不能拿它做判定"
+        );
+
+        // clean 通过、full 失败 → 整体必须判失败。
+        assert!(!ccs_normal_build_succeeded(true, true, failing_full_log));
+        // 两步都通过且 full 报告 0 错误 → 才算通过。
+        assert!(ccs_normal_build_succeeded(
+            true,
+            true,
+            "0 out of 1 projects have errors\n"
+        ));
+        // eclipsec 退出码非 0 时，日志说什么都不作数。
+        assert!(!ccs_normal_build_succeeded(
+            true,
+            false,
+            "0 out of 1 projects have errors\n"
+        ));
+        assert!(!ccs_normal_build_succeeded(
+            false,
+            true,
+            "0 out of 1 projects have errors\n"
+        ));
+        // clean 步骤是否打印汇总行没有验证过，所以不对它做这个要求。
+        assert!(ccs_normal_build_succeeded(
+            true,
+            true,
+            "0 out of 2 projects have errors\n"
+        ));
+    }
+
+    /// UV4 的早退型失败（工程打不开、缺 DFP、许可证不可用）不会写出 target 汇总行，
+    /// 原先这条路径返回 `Err("等待 Keil 构建日志超时")`，把退出码和已读日志一起丢掉。
+    #[test]
+    fn explains_why_the_keil_build_failed_instead_of_reporting_a_timeout() {
+        let no_summary = "*** error 15: cannot open project file\n";
+
+        // 缺 DFP / 打不开工程这一档要给出可操作的提示，而不是「构建失败」四个字。
+        let missing_pack = keil_failure_summary(false, Some(15), no_summary);
+        assert!(missing_pack.contains("15"), "{missing_pack}");
+        assert!(missing_pack.contains("DFP"), "{missing_pack}");
+
+        // 普通编译错误另有一档，别和上面那条混在一起。
+        let compile_error = keil_failure_summary(false, Some(2), "app.c(3): error: ...\n");
+        assert!(compile_error.contains('2'), "{compile_error}");
+        assert!(!compile_error.contains("DFP"), "{compile_error}");
+
+        // 卡死被主动终止时，summary 要说清是超时而不是编译错误。
+        let hung = keil_failure_summary(true, None, "");
+        assert!(hung.contains("无响应"), "{hung}");
+
+        // 退出码正常却没有汇总行，以及被外部信号杀掉，都要有各自的说法。
+        assert!(keil_failure_summary(false, Some(0), "").contains("汇总行"));
+        assert!(keil_failure_summary(false, None, "").contains("终止"));
+
+        // 日志说 0 错误但退出码 >= 2：两边矛盾时如实说出来，不能判成通过。
+        let contradictory =
+            keil_failure_summary(false, Some(11), "demo - 0 Error(s), 0 Warning(s)");
+        assert!(contradictory.contains("11"), "{contradictory}");
+    }
+
     #[test]
     fn detects_ccs_and_keil_projects_from_a_directory() {
         let ccs = temp_dir("ccs");
@@ -3500,6 +3775,94 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
         assert_eq!(result.device, "MSPM0G3507");
         assert_eq!(result.files[0].group, "App");
         assert_eq!(result.target_kind, ProjectKind::Ccs);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 回归：`.uvprojx` 的 <Groups> 几乎只列 .c/.s，头文件全靠 IncludePath 找。
+    /// 解析时不补扫目录，转出来的 CCS 工程就一个头文件都没有，导入后满屏
+    /// "could not open source file"，而转换本身报「成功」。
+    #[test]
+    fn collects_keil_headers_that_the_project_groups_never_list() {
+        let root = temp_dir("inspect-keil-headers");
+        fs::create_dir_all(root.join("inc")).unwrap();
+        fs::create_dir_all(root.join("Objects")).unwrap();
+        fs::write(root.join("main.c"), "#include \"app.h\"").unwrap();
+        fs::write(root.join("inc/app.h"), "#pragma once").unwrap();
+        fs::write(root.join("inc/board.hpp"), "#pragma once").unwrap();
+        // 构建产物目录里的头文件是上次编译的副本，不能收进来。
+        fs::write(root.join("Objects/stale.h"), "#pragma once").unwrap();
+        // Group 里偶尔确实会列头文件，这时不能重复收一次。
+        fs::write(root.join("listed.h"), "#pragma once").unwrap();
+        fs::write(
+            root.join("Blinky.uvprojx"),
+            r#"<Project><Targets><Target><TargetName>Blinky</TargetName><TargetOption><TargetCommonOption><Device>MSPM0G3507</Device></TargetCommonOption></TargetOption><Groups><Group><GroupName>App</GroupName><Files><File><FileName>main.c</FileName><FileType>1</FileType><FilePath>main.c</FilePath></File><File><FileName>listed.h</FileName><FileType>5</FileType><FilePath>listed.h</FilePath></File></Files></Group></Groups></Target></Targets></Project>"#,
+        )
+        .unwrap();
+
+        let result = inspect_project(&root).unwrap();
+        let headers: Vec<&str> = result
+            .files
+            .iter()
+            .filter(|file| file.file_type == "header")
+            .map(|file| file.path.as_str())
+            .collect();
+
+        assert!(headers.contains(&"inc/app.h"), "{headers:?}");
+        assert!(headers.contains(&"inc/board.hpp"), "{headers:?}");
+        assert!(
+            !headers.iter().any(|path| path.contains("Objects")),
+            "构建产物目录不该被收进来：{headers:?}"
+        );
+        assert_eq!(
+            headers.iter().filter(|path| **path == "listed.h").count(),
+            1,
+            "Group 已列出的头文件不该重复收集：{headers:?}"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 工程目录之外的 include 目录不会随工程复制，转换后必然丢失，得让用户知道。
+    #[test]
+    fn reports_include_paths_that_leave_the_project_directory() {
+        let root = temp_dir("keil-include-paths");
+        let escaping = escaping_include_paths(
+            &root,
+            &[
+                ".".into(),
+                "inc".into(),
+                "./drivers/inc".into(),
+                // 爬出工程根的相对路径
+                "../common/inc".into(),
+                // 先进后出、净深度没有出界，不算逃逸
+                "drivers/../inc".into(),
+                // 绝对路径与 UNC
+                r"C:\ti\mspm0_sdk\source".into(),
+                r"\\server\share\inc".into(),
+                "".into(),
+            ],
+        );
+
+        assert!(
+            escaping.contains(&"../common/inc".to_string()),
+            "{escaping:?}"
+        );
+        assert!(
+            escaping.contains(&r"C:\ti\mspm0_sdk\source".to_string()),
+            "{escaping:?}"
+        );
+        assert!(
+            escaping.contains(&r"\\server\share\inc".to_string()),
+            "{escaping:?}"
+        );
+        assert!(!escaping.contains(&"inc".to_string()), "{escaping:?}");
+        assert!(
+            !escaping.contains(&"drivers/../inc".to_string()),
+            "净深度没出界不该报：{escaping:?}"
+        );
+        assert!(
+            !escaping.iter().any(|value| value.is_empty()),
+            "{escaping:?}"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
