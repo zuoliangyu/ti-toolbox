@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
+    ffi::OsStr,
     fs::{self, File},
     io::{BufRead, BufReader, ErrorKind, Read},
     path::{Component, Path, PathBuf},
@@ -592,8 +593,51 @@ fn decode_console_bytes(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// 建一个不会弹控制台窗口的 [`Command`]。
+///
+/// 发布版是 `windows_subsystem = "windows"`（没有控制台），拉起 reg.exe / gmake.exe /
+/// UV4.exe 这类 CUI 程序时，即使 stdout 已经重定向到管道，Windows 仍会为它新分配一个
+/// 控制台窗口——用户点一次「一键配置」会连闪好几个黑框并抢走焦点。
+/// `CREATE_NO_WINDOW` 关掉这个行为。
+pub fn console_command(program: impl AsRef<OsStr>) -> Command {
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW
+        command.creation_flags(0x0800_0000);
+    }
+    command
+}
+
+/// 拼出 System32 下某个系统程序的绝对路径。
+///
+/// Rust 在 Windows 上对不含路径分隔符的程序名会先搜「当前 exe 所在目录」再搜 PATH，
+/// 不是硬绑 System32。便携版常被解压到「下载」目录直接运行，同目录里放一个 reg.exe
+/// 就能在用户点「自动检测」时被执行。取 `SystemRoot`，取不到再退回 `C:\Windows`。
+pub fn system32(executable: &str) -> PathBuf {
+    system32_under(
+        std::env::var_os("SystemRoot").map(PathBuf::from),
+        executable,
+    )
+}
+
+/// [`system32`] 的纯函数形态，方便测「SystemRoot 缺失」这条分支——直接在测试里
+/// 改进程级环境变量的话，`cargo test` 并行跑时会干扰同时调用 `system32()` 的其它测试。
+fn system32_under(system_root: Option<PathBuf>, executable: &str) -> PathBuf {
+    system_root
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("System32")
+        .join(executable)
+}
+
+/// System32 里的 `reg.exe`，不弹窗。所有注册表读写都必须走这里。
+fn reg_command() -> Command {
+    console_command(system32("reg.exe"))
+}
+
 fn query_registry_string(key: &str, value: &str) -> Option<String> {
-    let output = Command::new("reg")
+    let output = reg_command()
         .args(["query", key, "/v", value])
         .output()
         .ok()?;
@@ -792,7 +836,7 @@ fn keil_tool_registry_key() -> Option<String> {
         .into_iter()
         .map(|name| format!(r"HKCU\Software\Keil\{name}"))
         .find(|parent| {
-            Command::new("reg")
+            reg_command()
                 .args(["query", parent])
                 .output()
                 .is_ok_and(|output| output.status.success())
@@ -801,7 +845,7 @@ fn keil_tool_registry_key() -> Option<String> {
 }
 
 fn query_registry_key(key: &str) -> Result<String, String> {
-    let output = Command::new("reg")
+    let output = reg_command()
         .args(["query", key])
         .output()
         .map_err(|error| format!("无法读取 Keil Tools 配置：{error}"))?;
@@ -893,7 +937,7 @@ fn write_keil_tool_slot(
 /// [`write_keil_tool_slot`] 的可测形态：把两个注册表操作作为参数注入。
 ///
 /// 这是全仓唯一会改用户机器持久状态的写路径，而它的回滚语义（写一半失败要把整个
-/// 槽位删干净）恰恰最需要测试。直接 `Command::new("reg")` 没有可替换的缝，测试就只能
+/// 槽位删干净）恰恰最需要测试。直接 `reg_command()` 没有可替换的缝，测试就只能
 /// 去真的动用户注册表——所以把缝留在这里。
 fn write_keil_tool_slot_with(
     mut add: impl FnMut(&str, &str, &str) -> Result<(), String>,
@@ -938,7 +982,7 @@ fn write_keil_tool_slot_with(
 }
 
 fn add_registry_value(key: &str, name: &str, kind: &str, value: &str) -> Result<(), String> {
-    let output = Command::new("reg")
+    let output = reg_command()
         .args(["add", key, "/v", name, "/t", kind, "/d", value, "/f"])
         .output()
         .map_err(|error| format!("无法写入 Keil Tools 配置：{error}"))?;
@@ -950,7 +994,7 @@ fn add_registry_value(key: &str, name: &str, kind: &str, value: &str) -> Result<
 }
 
 fn delete_registry_value(key: &str, name: &str) -> Result<(), String> {
-    let output = Command::new("reg")
+    let output = reg_command()
         .args(["delete", key, "/v", name, "/f"])
         .output()
         .map_err(|error| format!("无法清理 Keil Tools 配置：{error}"))?;
@@ -975,7 +1019,7 @@ fn delete_registry_value(key: &str, name: &str) -> Result<(), String> {
 /// 查某个注册表值是否存在。查不动（reg.exe 起不来）时保守地当成「存在」，
 /// 让调用方按失败处理，而不是把一次真正的清理失败当成功糊弄过去。
 fn registry_value_exists(key: &str, name: &str) -> bool {
-    Command::new("reg")
+    reg_command()
         .args(["query", key, "/v", name])
         .output()
         .map(|output| output.status.success())
@@ -1250,7 +1294,7 @@ fn run_ccs(
     context: &mut BuildContext<'_>,
 ) -> Result<CommandResult, String> {
     let application = ccs_application(server, application);
-    let mut command = Command::new(server);
+    let mut command = console_command(server);
     command
         .args(["-nosplash", "-data"])
         .arg(metadata)
@@ -1294,7 +1338,7 @@ fn run_strict_ccs_link(
     let (patched, target, artifacts) = strict_makefile(&makefile)?;
     let strict_makefile = temp.join("strict-validation.mk");
     fs::write(&strict_makefile, patched).map_err(|error| error.to_string())?;
-    let mut command = Command::new(gmake);
+    let mut command = console_command(gmake);
     command
         .args(["-f"])
         .arg(&strict_makefile)
@@ -1375,7 +1419,7 @@ fn validate_keil_build(
     // UV4 只往 -o 指定的文件里写日志，没有 stdout 可流。原先用 `.status()` 阻塞等它跑完，
     // 于是（一）整个构建期间前端一行日志都看不到，跑完才一次性刷出来；
     // （二）阻塞在 wait 上，取消按钮按下去也没人理。改成 spawn + 轮询日志文件两者都解决。
-    let mut child = Command::new(&uv4)
+    let mut child = console_command(&uv4)
         .arg("-b")
         .arg(&project)
         .arg("-o")
@@ -1798,7 +1842,14 @@ fn run_streaming_command(
         }
         match receiver.recv_timeout(POLL_INTERVAL) {
             Ok(bytes) => {
-                let chunk = String::from_utf8_lossy(&bytes);
+                // gmake / armcl / eclipsec 在中文 Windows 上按控制台代码页（CP936）输出，
+                // 不是 UTF-8。原先用 from_utf8_lossy，报错行里的文件路径整段变成 U+FFFD，
+                // 用户看不出是哪个文件出的问题。判定用的标记串全是 ASCII，所以这只影响
+                // 可读性、不影响成败结论——但可读性正是这个日志存在的意义。
+                //
+                // 转发线程是按 `read_until(b'\n')` 逐行送的，块边界一定落在换行符上，
+                // 不会把一个多字节字符从中间切开，所以这里逐块解码是安全的。
+                let chunk = decode_console_bytes(&bytes);
                 context.emit(&chunk);
                 log.push_str(&chunk);
                 idle_since = Instant::now();
@@ -4457,6 +4508,36 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
         assert_eq!(*removed.borrow(), 0, "成功路径不该有任何删除动作");
     }
 
+    /// 系统程序必须用 System32 的绝对路径启动。Rust 在 Windows 上对不含路径分隔符的
+    /// 程序名会先搜「当前 exe 所在目录」再搜 PATH，而便携版常被解压到「下载」目录直接
+    /// 运行——同目录里放一个 reg.exe 就能在用户点「自动检测」时被执行。
+    #[test]
+    fn resolves_system_executables_under_system32() {
+        let reg = system32("reg.exe");
+        assert!(reg.is_absolute(), "{}", reg.display());
+        assert!(
+            reg.parent()
+                .and_then(|parent| parent.file_name())
+                .is_some_and(|name| name.eq_ignore_ascii_case("System32")),
+            "{}",
+            reg.display()
+        );
+        // 这台机器上它必须真的存在，否则所有注册表操作都会失败。
+        #[cfg(windows)]
+        assert!(reg.is_file(), "{} 不存在", reg.display());
+
+        // SystemRoot 缺失时退回 C:\Windows，而不是退化成相对路径——那样又会走回
+        // 「先搜当前目录」的老路，等于这道加固白做。
+        let fallback = system32_under(None, "cmd.exe");
+        assert!(fallback.is_absolute(), "{}", fallback.display());
+        assert_eq!(fallback, PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+        // 自定义 SystemRoot（有些企业镜像装在 D 盘）要被尊重。
+        assert_eq!(
+            system32_under(Some(PathBuf::from(r"D:\Windows")), "reg.exe"),
+            PathBuf::from(r"D:\Windows\System32\reg.exe")
+        );
+    }
+
     /// 单 Target 工程不该冒出多 Target 的警告。
     #[test]
     fn does_not_warn_about_targets_for_a_single_target_project() {
@@ -5102,7 +5183,8 @@ Build Time Elapsed: 00:00:01"#
             cancelled: &cancelled,
         };
         // ping 会跑差不多一分钟；测试若在秒级返回，就说明它确实是被杀掉的而不是跑完的。
-        let mut command = Command::new("cmd");
+        // 走 console_command 跑测试时也不会弹出黑框。
+        let mut command = console_command(system32("cmd.exe"));
         command.args(["/c", "ping", "-n", "60", "127.0.0.1"]);
         let started = Instant::now();
         let Err(error) = run_streaming_command(&mut command, &mut context) else {

@@ -1,7 +1,6 @@
 use std::{
     collections::HashMap,
     path::Path,
-    process::Command,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -122,7 +121,10 @@ fn open_external_link(url: String) -> Result<(), String> {
     if !is_allowed_external_link(&url) {
         return Err("只允许打开预设页面".into());
     }
-    Command::new("rundll32.exe")
+    // 用 System32 的绝对路径而不是裸文件名：Rust 在 Windows 上会先搜「当前 exe 所在
+    // 目录」再搜 PATH，而便携版常被解压到「下载」目录直接运行——同目录里放一个
+    // rundll32.exe 就能在用户点链接时被执行。console_command 顺带避免闪黑框。
+    ti_toolbox_core::console_command(ti_toolbox_core::system32("rundll32.exe"))
         .args(["url.dll,FileProtocolHandler", &url])
         .spawn()
         .map(|_| ())
