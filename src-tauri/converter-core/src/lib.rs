@@ -3594,6 +3594,29 @@ fn source_group(kind: &str) -> &'static str {
 /// 这种宏很可能排在真正的器件号前面——于是一个明明写着 MSPM0G3507 的工程会被
 /// 判成「无法识别 MSPM0 芯片」而拒绝转换。改成遍历所有出现位置，取第一个像器件号的。
 fn find_device(text: &str) -> Option<String> {
+    // 先认明确表达「这是器件」的那几个键。两代 CCS 的 .cproject 里都有
+    // `DEVICE_CONFIGURATION_ID=Cortex M.MSPM0G3507`；CCS 12 的 .ccsproject 另有
+    // `deviceVariant value="Cortex M.MSPM0G3507"`（CCS 21/Theia 已经不写这个字段了）。
+    //
+    // 兜底的全文扫描能work只是因为这些键恰好排在 ${COM_TI_MSPM0_SDK_INSTALL_DIR}
+    // 前面——那是文件生成顺序的巧合，不是可以依赖的性质。有明确来源就别赌顺序。
+    for key in ["DEVICE_CONFIGURATION_ID", "deviceVariant"] {
+        if let Some(device) = text
+            .match_indices(key)
+            .filter_map(|(start, _)| first_device_token(&text[start..]))
+            .next()
+        {
+            return Some(device);
+        }
+    }
+    first_device_token(text)
+}
+
+/// 从一段文本里取第一个形如 `MSPM0G3507` 的器件号。
+///
+/// 长度必须超过 `MSPM0` 本身，否则 `${COM_TI_MSPM0_SDK_INSTALL_DIR}` 里那个
+/// 紧跟下划线的 `MSPM0` 会被当成器件号。
+fn first_device_token(text: &str) -> Option<String> {
     text.match_indices("MSPM0").find_map(|(start, _)| {
         let device: String = text[start..]
             .chars()
@@ -4783,6 +4806,34 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
         // 常规情况不受影响。
         assert_eq!(find_device("MSPM0G3507"), Some("MSPM0G3507".into()));
         assert_eq!(find_device("no device here"), None);
+    }
+
+    /// 两代 CCS 生成的工程都要能识别出器件，而且不能依赖「器件号恰好排在
+    /// `${COM_TI_MSPM0_SDK_INSTALL_DIR}` 前面」这个文件生成顺序上的巧合。
+    ///
+    /// 真机对比过 CCS 12.8.0（Eclipse）和 CCS 21（Theia）建的工程：
+    /// 前者 `.ccsproject` 有 `deviceVariant`、后者完全没有这个字段，
+    /// 但两者的 `.cproject` 里都有 `DEVICE_CONFIGURATION_ID=Cortex M.MSPM0G3507`。
+    #[test]
+    fn reads_the_device_from_the_explicit_keys_both_ccs_generations_write() {
+        // CCS 12 / CCS 21 的 .cproject 形状。
+        let cproject = r#"<listOptionValue value="DEVICE_CONFIGURATION_ID=Cortex M.MSPM0G3507"/>
+            <listOptionValue value="__MSPM0G3507__"/>
+            <listOptionValue value="${COM_TI_MSPM0_SDK_INSTALL_DIR}/source"/>"#;
+        assert_eq!(find_device(cproject), Some("MSPM0G3507".into()));
+
+        // CCS 12 的 .ccsproject 独有字段。
+        let ccsproject = r#"<deviceVariant value="Cortex M.MSPM0G3507"/>"#;
+        assert_eq!(find_device(ccsproject), Some("MSPM0G3507".into()));
+
+        // 关键：SDK 宏排在明确的键**前面**时也必须拿对——纯靠全文顺序会翻车。
+        let macro_first = r#"<listOptionValue value="${COM_TI_MSPM0_SDK_INSTALL_DIR}/source/ti/driverlib"/>
+            <listOptionValue value="DEVICE_CONFIGURATION_ID=Cortex M.MSPM0G3507"/>"#;
+        assert_eq!(find_device(macro_first), Some("MSPM0G3507".into()));
+
+        // 明确的键存在但器件号残缺时，退回全文扫描而不是直接放弃。
+        let fallback = r#"<deviceVariant value=""/><listOptionValue value="__MSPM0G3507__"/>"#;
+        assert_eq!(find_device(fallback), Some("MSPM0G3507".into()));
     }
 
     /// 回归：补丁原先靠字面量 `defined(__GNUC__)` 匹配，匹配不上就返回 Err 一路冒泡
