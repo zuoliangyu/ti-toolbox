@@ -71,7 +71,10 @@ code, pre { font-family: "Cascadia Code", Consolas, monospace; }
 .progress > div[data-state="ready"] b { border-color: var(--blue); color: var(--blue); }
 .progress > div[data-state="complete"] b { border-color: var(--green); color: #0c0f11; background: var(--green); }
 .progress > div[data-state="error"] b { border-color: var(--red); color: var(--red); }
+/* cancelled 是空心琥珀：和 complete 的实心绿明确区分开——那一步做完了但没验证。 */
+.progress > div[data-state="cancelled"] b { border-color: var(--amber); color: var(--amber); }
 .progress > div[data-state="ready"] strong, .progress > div[data-state="complete"] strong { color: var(--muted-strong); }
+.progress > div[data-state="cancelled"] strong { color: var(--amber); }
 .progress > div[data-state="error"] strong { color: #ff8a82; }
 /* 出错的那一节标题也跟着标红，进度条只说「第几步坏了」，这里说「坏在哪一块」。 */
 .workflow-section[data-state="error"] .section-title h2 { color: #ff8a82; }
@@ -85,8 +88,13 @@ code, pre { font-family: "Cascadia Code", Consolas, monospace; }
 .section-title p { color: var(--muted); font-size: 9px; }
 .section-actions { display: flex; gap: 6px; }
 .text-button { min-height: 30px; padding: 5px 8px; color: var(--muted-strong); background: transparent; }
-label { display: block; margin-top: 13px; color: var(--muted-strong); font-size: 10px; font-weight: 700; }
-label > span { display: block; margin-bottom: 6px; }
+/* .field 是路径输入那几组的外层容器：原先是 <label> 把 input、浏览按钮和长提示
+   整个包起来，可访问名会把按钮文本和提示一起念进去。现在改成 label[for] 只当标题，
+   外层间距由 .field 负责，两种写法的视觉结果保持一致。 */
+label, .field { display: block; margin-top: 13px; color: var(--muted-strong); font-size: 10px; font-weight: 700; }
+label > span, .field > label { display: block; margin-bottom: 6px; }
+/* .field 内部的 label 已经由上一条给了下边距，不要再叠一层 margin-top。 */
+.field > label { margin-top: 0; }
 .path-control { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 7px; }
 input, select { width: 100%; min-width: 0; height: 37px; border: 1px solid var(--line-strong); border-radius: 6px; padding: 0 10px; color: var(--text); background: var(--field); font-size: 10px; }
 input { overflow: hidden; text-overflow: ellipsis; }
@@ -115,6 +123,12 @@ select { cursor: pointer; }
 .status code { overflow: hidden; color: var(--muted-strong); font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
 .status.success { border-left-color: var(--green); }
 .status.error { border-left-color: #ff6861; }
+/* 「做完了，但没验过」——取消构建、或没装目标 IDE 所以跳过了验证。
+   这两种既不是成功也不是失败，用绿色会和「构建验证均通过」完全混淆。 */
+.status.warning { border-left-color: var(--amber); }
+/* 输入框里填着路径、后端却没找到它——多半是 localStorage 恢复的旧路径，
+   目录已经被删掉或移动盘符变了。标出来，否则界面一边填着值一边红着「未找到」。 */
+input.is-stale { border-color: var(--amber); }
 .safety-note { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-top: 8px; color: var(--muted); font-size: 9px; }
 .primary { width: 100%; min-height: 41px; border-color: #ff756c; color: white; background: var(--red); }
 .primary:hover:not(:disabled) { border-color: #ff9b95; background: #d93b32; }
@@ -130,7 +144,10 @@ select { cursor: pointer; }
 .is-resizing { cursor: col-resize; user-select: none; }
 /* position: relative 是为了让「回到最新」浮在日志区上方：这个面板是三行网格，
    把按钮当成普通子元素会多出一行，把底部状态栏挤走。 */
-.terminal-panel { position: relative; display: grid; overflow: hidden; grid-column: 3; grid-row: 1 / 3; grid-template-rows: 48px minmax(0, 1fr) 30px; min-width: 0; background: var(--terminal); }
+/* min-width 是 JS 那份钳制之外的兜底：内联的 --workspace-panel-width 优先级很高，
+   万一它没被及时重算，这一条仍能保住终端面板不被挤没。与 main.ts 的
+   MIN_TERMINAL_WIDTH 对应。 */
+.terminal-panel { position: relative; display: grid; overflow: hidden; grid-column: 3; grid-row: 1 / 3; grid-template-rows: 48px minmax(0, 1fr) 30px; min-width: 320px; background: var(--terminal); }
 .terminal-panel > header { display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid #25292e; padding: 0 15px; background: #131619; }
 .terminal-panel > header > div { display: flex; align-items: center; gap: 9px; }
 .terminal-panel > header strong { font-size: 11px; }

@@ -211,6 +211,20 @@ fn is_portable_install() -> bool {
     !directory.join("uninstall.exe").is_file()
 }
 
+/// CSP 的取舍记在这里——tauri.conf.json 是 JSON，放不下注释，而且 tauri-build 会
+/// 拒绝 `_comment` 之类的额外字段（实测报 `unknown field`，直接构建失败）。
+///
+/// 这个 WebView 能调 `configure_keil_sysconfig`（写 HKCU + 改 SDK 文件）、
+/// `validate_project_build`（拉子进程）和 `open_external_link`，所以即便前端目前
+/// 没有可用的注入点（唯一的 innerHTML 是静态模板，动态内容一律走 textContent），
+/// 也该有一层纵深防御，而不是把 csp 留成 null。
+///
+/// 几个不能再收紧的地方：
+/// - `style-src` 需要 `'unsafe-inline'`：分隔条宽度是通过内联 style 写 CSS 变量设的。
+/// - `connect-src` 里的 `ipc:` 和 `http://ipc.localhost` 是 Tauri 2 的 IPC 通道，
+///   去掉应用直接起不来。
+/// - devCsp 额外放行 `ws://localhost:1420`，否则 vite 的 HMR 连不上；
+///   dev 下还要 `script-src 'unsafe-inline'`，因为 vite 会注入内联脚本。
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()

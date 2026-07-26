@@ -307,6 +307,16 @@ pub fn discover_keil_environment(
     })
 }
 
+/// TI 的安装器默认把东西放在 `<盘符>:\ti` 下。原先只看 C 和 D 两个盘写死，
+/// 装在 E/F 盘的用户怎么调「搜索层级」下拉框都是红色的「未找到」——那个下拉框
+/// 根本不作用于这里。改成遍历所有存在的固定盘。
+fn tool_install_roots(folder: &str) -> Vec<PathBuf> {
+    ('A'..='Z')
+        .map(|drive| PathBuf::from(format!("{drive}:\\")).join(folder))
+        .filter(|path| path.is_dir())
+        .collect()
+}
+
 fn discover_sdk(selected: &str) -> Option<PathBuf> {
     if !selected.is_empty() {
         let path = PathBuf::from(selected);
@@ -315,8 +325,8 @@ fn discover_sdk(selected: &str) -> Option<PathBuf> {
         }
     }
     let mut candidates = Vec::new();
-    for root in [Path::new(r"C:\ti"), Path::new(r"D:\ti")] {
-        let Ok(entries) = fs::read_dir(root) else {
+    for root in tool_install_roots("ti") {
+        let Ok(entries) = fs::read_dir(&root) else {
             continue;
         };
         for entry in entries.filter_map(Result::ok) {
@@ -330,16 +340,22 @@ fn discover_sdk(selected: &str) -> Option<PathBuf> {
     candidates.pop().map(|value| value.1)
 }
 
+/// 默认安装根下的搜索深度，**故意**不跟随用户选的「搜索层级」。
+///
+/// 那个下拉框描述的是「在你指定的目录下往下找几层」，默认 2。而默认根 `<盘符>:\ti`
+/// 到 eclipsec.exe 有四层（`ti\ccs2100\ccs\eclipse\eclipsec.exe`），跟随用户设置的话，
+/// 绝大多数人用默认值就再也检测不到 CCS——这是已知布局，深度应该由布局决定。
+const DEFAULT_ROOT_SEARCH_DEPTH: u8 = 4;
+
 fn discover_ccs(selected: &str, depth: u8) -> Option<PathBuf> {
     if !selected.is_empty() {
         if let Ok(path) = locate_ccs_server(Path::new(selected), depth) {
             return Some(path);
         }
     }
-    [Path::new(r"C:\ti"), Path::new(r"D:\ti")]
+    tool_install_roots("ti")
         .into_iter()
-        .filter(|path| path.is_dir())
-        .find_map(|path| locate_ccs_server(path, 4).ok())
+        .find_map(|path| locate_ccs_server(&path, DEFAULT_ROOT_SEARCH_DEPTH).ok())
 }
 
 fn discover_keil(selected: &str, depth: u8) -> Option<PathBuf> {
@@ -356,9 +372,11 @@ fn discover_keil(selected: &str, depth: u8) -> Option<PathBuf> {
         .and_then(|path| Path::new(path).parent())
         .and_then(|path| locate_uv4(path, depth).ok())
         .or_else(|| {
-            [Path::new(r"C:\Keil_v5"), Path::new(r"D:\Keil_v5")]
+            // 同 discover_sdk：不再只认 C/D 两个盘。这里的 depth 沿用用户设置——
+            // Keil_v5 到 UV4.exe 只有一层（`Keil_v5\UV4\UV4.exe`），默认 2 级够用。
+            tool_install_roots("Keil_v5")
                 .into_iter()
-                .find_map(|path| locate_uv4(path, depth).ok())
+                .find_map(|path| locate_uv4(&path, depth.max(2)).ok())
         })
 }
 
@@ -492,7 +510,7 @@ fn discover_sysconfig(selected: &str, ccs_executable: Option<&Path>) -> Option<P
             roots.push(root.to_path_buf());
         }
     }
-    roots.extend([PathBuf::from(r"C:\ti"), PathBuf::from(r"D:\ti")]);
+    roots.extend(tool_install_roots("ti"));
     let mut candidates = Vec::new();
     for root in roots {
         collect_sysconfig_paths(&root, 2, &mut candidates);
@@ -1166,8 +1184,10 @@ fn validate_ccs_build(
     let temp_path = temp.path().to_path_buf();
     let metadata = temp_path.join("metadata");
     let workspace = temp_path.join("workspace");
-    fs::create_dir_all(&metadata).map_err(|error| error.to_string())?;
-    fs::create_dir_all(&workspace).map_err(|error| error.to_string())?;
+    fs::create_dir_all(&metadata)
+        .map_err(|error| format!("无法创建 CCS 元数据目录 {}：{error}", metadata.display()))?;
+    fs::create_dir_all(&workspace)
+        .map_err(|error| format!("无法创建 CCS 工作区目录 {}：{error}", workspace.display()))?;
 
     let uses_temp_project = !ccs_in_place || projectspec.is_some();
     let result = (|| {
@@ -1362,7 +1382,12 @@ fn run_strict_ccs_link(
         .map_err(|error| format!("无法读取 CCS makefile：{error}"))?;
     let (patched, target, artifacts) = strict_makefile(&makefile)?;
     let strict_makefile = temp.join("strict-validation.mk");
-    fs::write(&strict_makefile, patched).map_err(|error| error.to_string())?;
+    fs::write(&strict_makefile, patched).map_err(|error| {
+        format!(
+            "无法写入严格链接 makefile {}：{error}",
+            strict_makefile.display()
+        )
+    })?;
     let mut command = console_command(gmake);
     command
         .args(["-f"])
@@ -2058,7 +2083,8 @@ fn copy_project_sources(
         let relative = safe_source_path(&file.path);
         let target = output.join(&relative);
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("无法创建目录 {}：{error}", parent.display()))?;
         }
         fs::copy(&source, &target)
             .map_err(|error| format!("复制 {} 失败：{error}", source.display()))?;
@@ -2069,14 +2095,15 @@ fn copy_project_sources(
             excluded: file.excluded,
         });
     }
+    let mut sysconfig_warnings = Vec::new();
     if inspection.kind == ProjectKind::Ccs && inspection.target_kind == ProjectKind::Keil {
-        include_ccs_sysconfig_outputs(root, output, &mut copied)?;
+        sysconfig_warnings = include_ccs_sysconfig_outputs(root, output, &mut copied)?;
     }
     if copied.is_empty() {
         return Err("源工程没有可转换的 C/C++、头文件、汇编或 SysConfig 文件".into());
     }
 
-    let mut warnings = Vec::new();
+    let mut warnings = sysconfig_warnings;
     if !outside.is_empty() {
         warnings.push(format!(
             "以下文件在工程描述里指向工程目录之外，出于安全考虑未复制：{}",
@@ -2127,7 +2154,8 @@ fn include_ccs_sysconfig_outputs(
     project_root: &Path,
     output: &Path,
     copied: &mut Vec<CopiedFile>,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
+    let mut warnings = Vec::new();
     let requires_sysconfig = copied.iter().any(|file| file.file_type == "syscfg")
         || copied.iter().any(|file| {
             matches!(file.file_type.as_str(), "source" | "header")
@@ -2135,7 +2163,7 @@ fn include_ccs_sysconfig_outputs(
                     .is_ok_and(|content| content.contains("ti_msp_dl_config.h"))
         });
     if !requires_sysconfig {
-        return Ok(());
+        return Ok(warnings);
     }
 
     for (name, file_type) in [
@@ -2168,7 +2196,9 @@ fn include_ccs_sysconfig_outputs(
                 copied[index].relative = desired;
             }
             if name.eq_ignore_ascii_case("ti_msp_dl_config.h") {
-                make_sysconfig_header_armclang_compatible(&output.join(&copied[index].relative))?;
+                warnings.extend(make_sysconfig_header_armclang_compatible(
+                    &output.join(&copied[index].relative),
+                )?);
             }
             continue;
         }
@@ -2181,7 +2211,7 @@ fn include_ccs_sysconfig_outputs(
         fs::copy(&source, &target)
             .map_err(|error| format!("复制 {} 失败：{error}", source.display()))?;
         if name.eq_ignore_ascii_case("ti_msp_dl_config.h") {
-            make_sysconfig_header_armclang_compatible(&target)?;
+            warnings.extend(make_sysconfig_header_armclang_compatible(&target)?);
         }
         copied.push(CopiedFile {
             relative: relative.to_string_lossy().replace('\\', "/"),
@@ -2191,28 +2221,56 @@ fn include_ccs_sysconfig_outputs(
             excluded: false,
         });
     }
-    Ok(())
+    Ok(warnings)
 }
 
-fn make_sysconfig_header_armclang_compatible(header: &Path) -> Result<(), String> {
+/// 给 SysConfig 生成的头文件打 ArmClang 兼容补丁。
+///
+/// 返回一条可选的警告：补不上时**不再让整个转换失败**。原先匹配不到字面量
+/// `defined(__GNUC__)` 就返回 Err 一路冒泡终止 convert_project，用户只得到一句
+/// 「无法自动兼容 ArmClang」，连个「跳过继续」的出路都没有——而 SysConfig 换个版本
+/// 把它写成 `#elif defined (__GNUC__)`（`defined` 和括号之间多一个空格）就会中招。
+/// 现在容忍这处空白，实在匹配不上就降级成警告，让用户自己去改那一行。
+fn make_sysconfig_header_armclang_compatible(header: &Path) -> Result<Option<String>, String> {
     let content = fs::read_to_string(header)
         .map_err(|error| format!("无法读取 {}：{error}", header.display()))?;
     if !content.contains("SYSCONFIG_WEAK")
         || content.contains("defined(__clang__)")
         || content.contains("defined(__ARMCC_VERSION)")
     {
-        return Ok(());
+        return Ok(None);
     }
-    let replacement = "defined(__GNUC__) || defined(__clang__) || defined(__ARMCC_VERSION)";
-    let updated = if content.contains("defined(__GNUC__)") {
-        content.replacen("defined(__GNUC__)", replacement, 1)
-    } else {
-        return Err(format!(
-            "{} 中的 SYSCONFIG_WEAK 定义无法自动兼容 ArmClang",
+    // `defined` 与 `(` 之间允许有空白；只替换第一处，后面的分支不动。
+    let Some((start, len)) = find_defined_gnuc(&content) else {
+        return Ok(Some(format!(
+            "{} 里的 SYSCONFIG_WEAK 不是预期的写法，未能自动加上 ArmClang 分支；\
+             如果 Keil 构建报 SYSCONFIG_WEAK 未定义，请手动把该行的 __GNUC__ 判断改成 \
+             `defined(__GNUC__) || defined(__clang__) || defined(__ARMCC_VERSION)`",
             header.display()
-        ));
+        )));
     };
-    fs::write(header, updated).map_err(|error| format!("无法更新 {}：{error}", header.display()))
+    let mut updated = String::with_capacity(content.len() + 48);
+    updated.push_str(&content[..start]);
+    updated.push_str("defined(__GNUC__) || defined(__clang__) || defined(__ARMCC_VERSION)");
+    updated.push_str(&content[start + len..]);
+    fs::write(header, updated)
+        .map_err(|error| format!("无法更新 {}：{error}", header.display()))?;
+    Ok(None)
+}
+
+/// 找第一处 `defined` + 可选空白 + `(__GNUC__)`，返回起始下标和整段长度。
+fn find_defined_gnuc(content: &str) -> Option<(usize, usize)> {
+    let mut search = 0;
+    while let Some(offset) = content[search..].find("defined") {
+        let start = search + offset;
+        let rest = &content[start + "defined".len()..];
+        let spaces = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+        if rest[spaces..].starts_with("(__GNUC__)") {
+            return Some((start, "defined".len() + spaces + "(__GNUC__)".len()));
+        }
+        search = start + "defined".len();
+    }
+    None
 }
 
 fn find_generated_sysconfig_file(root: &Path, name: &str) -> Result<Option<PathBuf>, String> {
@@ -2349,7 +2407,8 @@ fn generate_keil(
 ) -> Result<(Vec<String>, Vec<String>), String> {
     let template_dir = template_root.join("keil");
     let template = find_first_file(&template_dir, "uvprojx")?.ok_or("SDK 模板缺少 .uvprojx")?;
-    let text = fs::read_to_string(&template).map_err(|error| error.to_string())?;
+    let text = fs::read_to_string(&template)
+        .map_err(|error| format!("无法读取 Keil 模板 {}：{error}", template.display()))?;
     let mut xml =
         Element::parse(text.as_bytes()).map_err(|error| format!("Keil 模板无法解析：{error}"))?;
     let project_name = normalized_project_name(&inspection.name, "keil");
@@ -2400,8 +2459,10 @@ fn generate_keil(
         .file_name()
         .and_then(|value| value.to_str())
         .ok_or("链接脚本名无效")?;
-    fs::copy(&startup, output.join(startup_name)).map_err(|error| error.to_string())?;
-    fs::copy(&scatter, output.join(scatter_name)).map_err(|error| error.to_string())?;
+    fs::copy(&startup, output.join(startup_name))
+        .map_err(|error| format!("无法复制启动文件 {}：{error}", startup.display()))?;
+    fs::copy(&scatter, output.join(scatter_name))
+        .map_err(|error| format!("无法复制分散加载文件 {}：{error}", scatter.display()))?;
     set_element_text(&mut xml, "ScatterFile", &format!("./{scatter_name}"))?;
 
     if let Some(library) = element_text(&xml, "Misc") {
@@ -2487,7 +2548,8 @@ fn generate_ccs(
     let template_dir = template_root.join("ticlang");
     let template = find_first_file(&template_dir, "projectspec")?
         .ok_or("SDK 模板缺少 TI Clang .projectspec")?;
-    let text = fs::read_to_string(&template).map_err(|error| error.to_string())?;
+    let text = fs::read_to_string(&template)
+        .map_err(|error| format!("无法读取 CCS 模板 {}：{error}", template.display()))?;
     let mut xml =
         Element::parse(text.as_bytes()).map_err(|error| format!("CCS 模板无法解析：{error}"))?;
     let project_name = normalized_project_name(&inspection.name, "ccs");
@@ -3385,13 +3447,20 @@ fn source_group(kind: &str) -> &'static str {
     }
 }
 
+/// 从工程文件的原始文本里找器件号。
+///
+/// 原先只看**第一处** `MSPM0`：`take_while` 遇到非字母数字（比如 `_`）就停，凑不满
+/// 长度就返回 None，不会再往后找。而 `.cproject` 里 `${COM_TI_MSPM0_SDK_INSTALL_DIR}`
+/// 这种宏很可能排在真正的器件号前面——于是一个明明写着 MSPM0G3507 的工程会被
+/// 判成「无法识别 MSPM0 芯片」而拒绝转换。改成遍历所有出现位置，取第一个像器件号的。
 fn find_device(text: &str) -> Option<String> {
-    let start = text.find("MSPM0")?;
-    let device: String = text[start..]
-        .chars()
-        .take_while(|character| character.is_ascii_alphanumeric())
-        .collect();
-    (device.len() > 5).then_some(device)
+    text.match_indices("MSPM0").find_map(|(start, _)| {
+        let device: String = text[start..]
+            .chars()
+            .take_while(|character| character.is_ascii_alphanumeric())
+            .collect();
+        (device.len() > 5).then_some(device)
+    })
 }
 
 fn file_name(path: &Path) -> String {
@@ -4557,6 +4626,78 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
             system32_under(Some(PathBuf::from(r"D:\Windows")), "reg.exe"),
             PathBuf::from(r"D:\Windows\System32\reg.exe")
         );
+    }
+
+    /// 回归：原先只看**第一处** `MSPM0`，凑不满长度就直接放弃。而 .cproject 里
+    /// `${COM_TI_MSPM0_SDK_INSTALL_DIR}` 这种宏很可能排在真正的器件号前面，
+    /// 于是一个明明写着 MSPM0G3507 的工程会被判成「无法识别 MSPM0 芯片」而拒绝转换。
+    #[test]
+    fn finds_the_device_even_when_a_macro_mentions_mspm0_first() {
+        // 宏在前、器件号在后。
+        assert_eq!(
+            find_device("${COM_TI_MSPM0_SDK_INSTALL_DIR}/source ... Device=MSPM0G3507"),
+            Some("MSPM0G3507".into())
+        );
+        // 只有宏、没有真正的器件号时仍然返回 None，不能瞎猜。
+        assert_eq!(find_device("${COM_TI_MSPM0_SDK_INSTALL_DIR}"), None);
+        // 常规情况不受影响。
+        assert_eq!(find_device("MSPM0G3507"), Some("MSPM0G3507".into()));
+        assert_eq!(find_device("no device here"), None);
+    }
+
+    /// 回归：补丁原先靠字面量 `defined(__GNUC__)` 匹配，匹配不上就返回 Err 一路冒泡
+    /// 终止整个 convert_project——SysConfig 换个版本写成 `defined (__GNUC__)`
+    /// （多一个空格）就会让转换彻底失败，用户连「跳过继续」的出路都没有。
+    #[test]
+    fn patches_sysconfig_header_tolerating_whitespace_and_degrades_to_a_warning() {
+        let root = temp_dir("armclang-compat");
+
+        // 带空格的写法也要能补上。
+        let spaced = root.join("spaced.h");
+        fs::write(
+            &spaced,
+            "#if defined(__TI_COMPILER_VERSION__)\n\
+             #define SYSCONFIG_WEAK __attribute__((weak))\n\
+             #elif defined (__GNUC__)\n\
+             #define SYSCONFIG_WEAK __attribute__((weak))\n\
+             #endif\n",
+        )
+        .unwrap();
+        assert_eq!(
+            make_sysconfig_header_armclang_compatible(&spaced).unwrap(),
+            None
+        );
+        let patched = fs::read_to_string(&spaced).unwrap();
+        assert!(patched.contains("__ARMCC_VERSION"), "{patched}");
+
+        // 完全不认识的写法：降级成警告，不能让整个转换失败。
+        let odd = root.join("odd.h");
+        fs::write(&odd, "#define SYSCONFIG_WEAK __weak\n").unwrap();
+        let warning = make_sysconfig_header_armclang_compatible(&odd)
+            .unwrap()
+            .expect("应当给出警告而不是静默通过");
+        assert!(warning.contains("SYSCONFIG_WEAK"), "{warning}");
+        assert!(
+            warning.contains("__ARMCC_VERSION"),
+            "提示要能指导用户：{warning}"
+        );
+        // 文件不该被改动。
+        assert_eq!(
+            fs::read_to_string(&odd).unwrap(),
+            "#define SYSCONFIG_WEAK __weak\n"
+        );
+
+        // 已经兼容过的文件不重复处理。
+        let done = root.join("done.h");
+        let already = "#if defined(__GNUC__) || defined(__clang__)\n#define SYSCONFIG_WEAK x\n";
+        fs::write(&done, already).unwrap();
+        assert_eq!(
+            make_sysconfig_header_armclang_compatible(&done).unwrap(),
+            None
+        );
+        assert_eq!(fs::read_to_string(&done).unwrap(), already);
+
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// 单 Target 工程不该冒出多 Target 的警告。

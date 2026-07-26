@@ -211,30 +211,37 @@ app.innerHTML = `
             </div>
           </header>
           <div class="field-grid">
-            <label>
-              <span>MSPM0 SDK 根目录（必需）</span>
-              <div class="path-control"><input id="sdk-path" placeholder="包含 .metadata/product.json 的目录" /><button id="pick-sdk">浏览</button></div>
-            </label>
-            <label>
-              <span id="pack-label">CMSIS Pack（CCS → Keil 必需）</span>
-              <div class="path-control"><input id="pack-path" placeholder="例如 D:\\Keil_v5\\ARM\\Packs\\TexasInstruments\\MSPM0G1X0X_G3X0X_DFP\\1.3.1" /><button id="pick-pack">浏览</button></div>
-              <small class="field-hint">常见位置：D:\\Keil_v5\\ARM\\Packs\\TexasInstruments\\MSPM0G1X0X_G3X0X_DFP\\1.3.1，也可选择 .pack/.pdsc 文件。</small>
-            </label>
-            <label class="conversion-only-field">
-              <span>CCS 安装目录（CCS → Keil 必需）</span>
-              <div class="path-control"><input id="ccs-path" placeholder="例如 D:\\ti\\ccs2100\\ccs\\theia" /><button id="pick-ccs">浏览</button></div>
-            </label>
-            <label>
-              <span id="keil-label">Keil 安装目录（可选）</span>
-              <div class="path-control"><input id="keil-path" placeholder="例如 D:\\Keil_v5" /><button id="pick-keil">浏览</button></div>
-              <small class="field-hint">常见安装位置：D:\\Keil_v5。</small>
-            </label>
-            <label>
-              <span id="sysconfig-label">SysConfig 根目录（可选）</span>
-              <div class="path-control"><input id="sysconfig-path" placeholder="需包含 sysconfig_gui.bat 与 sysconfig_cli.bat" /><button id="pick-sysconfig">浏览</button></div>
-            </label>
+            <div class="field">
+              <!-- 用 for/id 显式关联，而不是把 input 包在 label 里：包裹型 label 的
+                   可访问名取整个子树的文本，会把「浏览」按钮和下面那行长提示一起念进去，
+                   #pack-path 的可访问名会变成「CMSIS Pack（CCS → Keil 必需） 浏览
+                   常见位置：D:\Keil_v5\ARM\Packs\...，也可选择 .pack/.pdsc 文件。」。
+                   长提示改用 aria-describedby 挂上去，五个「浏览」按钮各自给 aria-label
+                   ——否则读屏里它们全叫「浏览」，分不出是哪一个。 -->
+              <label for="sdk-path">MSPM0 SDK 根目录（必需）</label>
+              <div class="path-control"><input id="sdk-path" placeholder="包含 .metadata/product.json 的目录" /><button id="pick-sdk" aria-label="浏览选择 MSPM0 SDK 根目录">浏览</button></div>
+            </div>
+            <div class="field">
+              <label for="pack-path" id="pack-label">CMSIS Pack（CCS → Keil 必需）</label>
+              <div class="path-control"><input id="pack-path" aria-describedby="pack-hint" placeholder="例如 D:\\Keil_v5\\ARM\\Packs\\TexasInstruments\\MSPM0G1X0X_G3X0X_DFP\\1.3.1" /><button id="pick-pack" aria-label="浏览选择 CMSIS Pack">浏览</button></div>
+              <small class="field-hint" id="pack-hint">常见位置：D:\\Keil_v5\\ARM\\Packs\\TexasInstruments\\MSPM0G1X0X_G3X0X_DFP\\1.3.1，也可选择 .pack/.pdsc 文件。</small>
+            </div>
+            <div class="field conversion-only-field">
+              <label for="ccs-path">CCS 安装目录（CCS → Keil 必需）</label>
+              <div class="path-control"><input id="ccs-path" placeholder="例如 D:\\ti\\ccs2100\\ccs\\theia" /><button id="pick-ccs" aria-label="浏览选择 CCS 安装目录">浏览</button></div>
+            </div>
+            <div class="field">
+              <label for="keil-path" id="keil-label">Keil 安装目录（可选）</label>
+              <div class="path-control"><input id="keil-path" aria-describedby="keil-hint" placeholder="例如 D:\\Keil_v5" /><button id="pick-keil" aria-label="浏览选择 Keil 安装目录">浏览</button></div>
+              <small class="field-hint" id="keil-hint">常见安装位置：D:\\Keil_v5。</small>
+            </div>
+            <div class="field">
+              <label for="sysconfig-path" id="sysconfig-label">SysConfig 根目录（可选）</label>
+              <div class="path-control"><input id="sysconfig-path" placeholder="需包含 sysconfig_gui.bat 与 sysconfig_cli.bat" /><button id="pick-sysconfig" aria-label="浏览选择 SysConfig 根目录">浏览</button></div>
+            </div>
             <label class="search-depth-field">
               <span>工具目录向下搜索层级</span>
+              <small class="field-hint">只作用于你在上面填写的目录；留空时会按已知布局搜索各盘的 <code>\ti</code> 和 <code>\Keil_v5</code>。</small>
               <select id="tool-search-depth">
                 <option value="0">0 级（仅当前目录）</option>
                 <option value="1">1 级</option>
@@ -393,6 +400,13 @@ logFollowButton.addEventListener("click", () => {
 });
 // 用户自己滚动时立刻更新按钮的显隐，不用等下一帧日志刷新。
 terminalLog.addEventListener("scroll", updateLogFollowState);
+
+// 分隔条的位置是拖动那一刻算出来的固定像素值，写死在内联样式里。窗口从最大化
+// 还原之后，这个值可能已经超过新的可用宽度——终端面板被挤成 0 宽、分隔条跑到
+// 视口外，而 body 是 overflow:hidden，根本够不着它。窗口尺寸变了就重新钳一次。
+window.addEventListener("resize", () => {
+  setWorkspacePanelWidth(workspaceHeader.getBoundingClientRect().width);
+});
 cancelBuildButton.addEventListener("click", cancelRunningBuild);
 element("check-update").addEventListener("click", exclusive(() => checkForUpdates(true)));
 element("show-resources").addEventListener("click", () => resourcesDialog.showModal());
@@ -599,9 +613,12 @@ function exclusive(action: () => Promise<void>): () => void {
   };
 }
 
+/// 终端面板至少要留出的宽度。和 styles.css 里 .terminal-panel 的 min-width 对应。
+const MIN_TERMINAL_WIDTH = 320;
+
 function setWorkspacePanelWidth(width: number): void {
   const min = 300;
-  const max = Math.max(min, workspace.clientWidth - 320);
+  const max = Math.max(min, workspace.clientWidth - MIN_TERMINAL_WIDTH);
   const value = Math.min(max, Math.max(min, width));
   workspace.style.setProperty("--workspace-panel-width", `${value}px`);
   workspaceResizer.setAttribute("aria-valuemin", String(min));
@@ -745,11 +762,14 @@ async function detectEnvironment(): Promise<void> {
         searchDepth: Number(toolSearchDepth.value),
       },
     });
-    applyDiscoveredPath(sdkInput, "sdkPath", environment.sdkPath);
-    applyDiscoveredPath(packInput, "packPath", environment.packPath);
-    applyDiscoveredPath(ccsInput, "ccsPath", environment.ccsPath);
-    applyDiscoveredPath(keilInput, "keilPath", environment.keilPath);
-    applyDiscoveredPath(sysconfigInput, "sysconfigPath", environment.sysconfigPath);
+    const replaced = [
+      ["MSPM0 SDK", applyDiscoveredPath(sdkInput, "sdkPath", environment.sdkPath)],
+      ["CMSIS Pack", applyDiscoveredPath(packInput, "packPath", environment.packPath)],
+      ["CCS", applyDiscoveredPath(ccsInput, "ccsPath", environment.ccsPath)],
+      ["Keil", applyDiscoveredPath(keilInput, "keilPath", environment.keilPath)],
+      ["SysConfig", applyDiscoveredPath(sysconfigInput, "sysconfigPath", environment.sysconfigPath)],
+    ] as const;
+    notePathReplacements(environment, replaced);
     renderEnvironment(environment);
     const ready = environmentReady();
     markStep("resource", ready ? "ready" : "error");
@@ -786,9 +806,11 @@ async function detectKeilEnvironment(): Promise<void> {
         searchDepth: Number(toolSearchDepth.value),
       },
     });
-    applyDiscoveredPath(sdkInput, "sdkPath", setupEnvironment.sdkPath);
-    applyDiscoveredPath(keilInput, "keilPath", setupEnvironment.keilPath);
-    applyDiscoveredPath(sysconfigInput, "sysconfigPath", setupEnvironment.sysconfigPath);
+    notePathReplacements(setupEnvironment, [
+      ["MSPM0 SDK", applyDiscoveredPath(sdkInput, "sdkPath", setupEnvironment.sdkPath)],
+      ["Keil", applyDiscoveredPath(keilInput, "keilPath", setupEnvironment.keilPath)],
+      ["SysConfig", applyDiscoveredPath(sysconfigInput, "sysconfigPath", setupEnvironment.sysconfigPath)],
+    ]);
     renderKeilEnvironment(setupEnvironment);
   } catch (error) {
     setupEnvironment = null;
@@ -874,14 +896,59 @@ async function openPackDownload(): Promise<void> {
   try {
     await invoke("open_external_link", { url });
   } catch (error) {
-    showStatus("无法打开 Pack 下载页", errorMessage(error), true);
+    // 必须走 showCurrentStatus：#status 在 .conversion-panel.conversion-only 里，
+    // setup 模式下被 CSS `display: none !important` 整块隐藏，写进去界面毫无变化，
+    // aria-live 在 display:none 下也不会播报——而这个按钮在 setup 模式下恰恰是可见的。
+    showCurrentStatus("无法打开 Pack 下载页", errorMessage(error), true);
   }
 }
 
-function applyDiscoveredPath(input: HTMLInputElement, storageKey: string, value: string | null): void {
-  if (!value) return;
+/// 把 applyDiscoveredPath 报告的替换汇总成一条警告，挂进本次检测结果里。
+///
+/// 自动检测覆盖掉用户手填的路径本身是合理行为（用户填的那个校验没过），但必须让
+/// 用户看见——否则他会以为工具用的就是自己指定的那套 SDK。
+function notePathReplacements(
+  target: { warnings: string[] },
+  entries: ReadonlyArray<readonly [string, string | null]>,
+): void {
+  const replaced = entries.filter(([, previous]) => previous);
+  if (!replaced.length) return;
+  target.warnings = [
+    ...target.warnings,
+    `已用自动检测结果替换你填写的路径：${replaced
+      .map(([label, previous]) => `${label}（原为 ${previous}）`)
+      .join("、")}。若要坚持使用原路径，请确认它确实有效后重新填写。`,
+  ];
+}
+
+/// 把后端检测到的路径写回输入框，并在「悄悄改掉了用户填的东西」时留下痕迹。
+///
+/// 后端 discover_* 的逻辑是「用户给的校验不过 → 忽略 → 回退默认根」，回退成功时
+/// 一条警告都不产生。装了两套 SDK 的用户特意粘贴 E:\ti\mspm0_sdk_2_03，输入框会
+/// 瞬间被改成 C:\ti\mspm0_sdk_2_10，卡片还是绿的「已就绪」——生成的工程 include
+/// 全指向另一套 SDK，编译时才炸。
+///
+/// 返回被替换掉的旧值，交给调用方汇总成提示。
+function applyDiscoveredPath(
+  input: HTMLInputElement,
+  storageKey: string,
+  value: string | null,
+): string | null {
+  const previous = input.value.trim();
+  if (!value) {
+    // 后端没找到，而输入框里还留着（多半是 localStorage 恢复的）旧路径：
+    // 标出来，否则界面上一边填着路径、一边红着「未找到」，看着自相矛盾。
+    input.setAttribute("aria-invalid", previous ? "true" : "false");
+    input.classList.toggle("is-stale", Boolean(previous));
+    return null;
+  }
+  input.removeAttribute("aria-invalid");
+  input.classList.remove("is-stale");
   input.value = value;
   saveSetting(storageKey, value);
+  // 路径比较不区分大小写：Windows 上 D:\ti 和 d:\TI 是同一个目录。
+  const replaced = previous && previous.toLowerCase() !== value.toLowerCase();
+  return replaced ? previous : null;
 }
 
 async function inspectProject(): Promise<void> {
@@ -1016,7 +1083,9 @@ async function convertProject(): Promise<void> {
     });
     const canValidateTarget = report.targetKind === "ccs" ? Boolean(environment?.ccsExecutable) : Boolean(environment?.keilExecutable);
     if (!canValidateTarget) {
-      statusView.className = "status success report";
+      // 「转换完成但没验证」不能用绿色：和「转换与构建验证均通过」长得一模一样，
+      // 而这个工具的价值恰恰在于后者。用琥珀色如实表达「做完了，但没验过」。
+      statusView.className = "status warning report";
       statusView.replaceChildren(
         textBlock("strong", `转换完成，未执行 ${kindLabel(report.targetKind)} 构建验证`),
         textBlock("span", `${report.device} · 共生成 ${report.generatedFiles.length} 个文件；未配置目标 IDE，可稍后手动构建`),
@@ -1024,7 +1093,7 @@ async function convertProject(): Promise<void> {
         ...(report.warnings.length ? [textBlock("small", report.warnings.join("；"))] : []),
       );
       appendLog(`DONE   ${kindLabel(report.sourceKind)} → ${kindLabel(report.targetKind)} 转换完成，未执行目标构建验证`);
-      markStep("output", "complete");
+      markStep("output", "cancelled");
       await discardSourceValidation();
       return;
     }
@@ -1035,14 +1104,14 @@ async function convertProject(): Promise<void> {
     } catch (error) {
       // 工程已经生成好了，只是没验证成。取消属于用户的主动选择，不该报成红色失败。
       const cancelled = isCancellation(error);
-      statusView.className = `status ${cancelled ? "success" : "error"} report`;
+      statusView.className = `status ${cancelled ? "warning" : "error"} report`;
       statusView.replaceChildren(
         textBlock("strong", cancelled ? `转换完成，已取消 ${kindLabel(report.targetKind)} 构建验证` : `转换完成，但无法启动 ${kindLabel(report.targetKind)} 构建验证`),
         textBlock("span", cancelled ? `${report.device} · 共生成 ${report.generatedFiles.length} 个文件；目标工程未经构建验证` : errorMessage(error)),
         textBlock("code", report.outputPath),
       );
       appendLog(`${cancelled ? "CANCEL" : "ERROR "} 转换完成，${cancelled ? "已取消" : "无法启动"} ${kindLabel(report.targetKind)} 构建验证${cancelled ? "" : ` · ${errorMessage(error)}`}`);
-      markStep("output", cancelled ? "complete" : "error");
+      markStep("output", cancelled ? "cancelled" : "error");
       await discardSourceValidation();
       return;
     }
@@ -1110,7 +1179,18 @@ function renderBuildReport(container: HTMLElement, report: BuildValidationReport
   const summary = document.createElement("summary");
   summary.textContent = "查看完整构建日志";
   const log = document.createElement("pre");
-  log.textContent = report.log;
+  // 实时日志区有 MAX_LOG_LINES 封顶，但同一份数据走报告这条路时原先零保护：
+  // 一次 CCS 全量构建能有几万行，展开时 Chromium 要一次性做完 pre-wrap 布局，
+  // 主线程冻结数秒。这里同样截断，完整内容让用户去开 logPath 指向的文件。
+  const lines = report.log.trimEnd().split(/\r?\n/);
+  if (lines.length > REPORT_LOG_LINES) {
+    const dropped = lines.length - REPORT_LOG_LINES;
+    log.textContent = `… 已省略较早的 ${dropped} 行${
+      report.logPath ? "，完整日志见上方路径" : ""
+    } …\n${lines.slice(dropped).join("\n")}`;
+  } else {
+    log.textContent = report.log;
+  }
   details.append(summary, log);
   result.append(details);
   container.append(result);
@@ -1181,7 +1261,12 @@ function kindLabel(kind: ProjectKind): string {
   return kind === "ccs" ? "CCS" : "Keil";
 }
 
-function markStep(name: "resource" | "project" | "output", state: "idle" | "ready" | "error" | "complete"): void {
+function markStep(
+  name: "resource" | "project" | "output",
+  // cancelled 单独一档：取消既不是成功也不是失败，用绿色渲染会和「构建验证通过」
+  // 在视觉上完全一致，而这个工具的卖点正是真实构建验证——颜色和事实反着来最要命。
+  state: "idle" | "ready" | "error" | "complete" | "cancelled",
+): void {
   element(`${name}-step`).dataset.state = state;
   element(`${name}-progress`).dataset.state = state;
 }
@@ -1291,6 +1376,9 @@ function showCurrentStatus(title: string, detail = "", error = false): void {
 // 完整日志始终由后端在 report.log 里带回来，实时窗口裁掉早期内容不会丢信息。
 const MAX_LOG_LINES = 6000;
 const KEEP_LOG_LINES = 4000;
+/// 构建报告里「查看完整构建日志」展开时最多渲染多少行。比实时区更严：
+/// 这块是一次性铺开的，而实时区是增量追加。
+const REPORT_LOG_LINES = 2000;
 
 let logBuffer = "";
 let logFlush = 0;
