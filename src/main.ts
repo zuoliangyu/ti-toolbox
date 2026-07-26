@@ -28,7 +28,16 @@ interface EnvironmentDiscovery {
   keilExecutable: string | null;
   sysconfigPath: string | null;
   sysconfigExecutable: string | null;
+  /** 默认位置下发现的全部 CCS 安装。装了多套时用来渲染切换下拉框。 */
+  ccsInstallations: CcsInstallation[];
   warnings: string[];
+}
+
+interface CcsInstallation {
+  /** 安装根目录，选中后直接填进「CCS 安装目录」输入框。 */
+  path: string;
+  /** 目录名，例如 ccs1281、ccs2100，用作下拉项文本。 */
+  name: string;
 }
 
 interface KeilEnvironmentDiscovery {
@@ -229,6 +238,13 @@ app.innerHTML = `
             <div class="field conversion-only-field">
               <label for="ccs-path">CCS 安装目录（CCS → Keil 必需）</label>
               <div class="path-control"><input id="ccs-path" placeholder="例如 D:\\ti\\ccs2100\\ccs\\theia" /><button id="pick-ccs" aria-label="浏览选择 CCS 安装目录">浏览</button></div>
+              <!-- 装了多套 CCS 时才显示。自动检测是「先找到先用」不按版本挑，
+                   而 CCS 12 建的工程通常还得用 CCS 12 打开——既然扫的时候已经把它们
+                   都找出来了，就直接让用户选，比丢一句「请手动指定」有用。 -->
+              <div class="ccs-picker" id="ccs-picker" hidden>
+                <label for="ccs-choice">检测到多套 CCS，切换：</label>
+                <select id="ccs-choice"></select>
+              </div>
             </div>
             <div class="field">
               <label for="keil-path" id="keil-label">Keil 安装目录（可选）</label>
@@ -305,6 +321,8 @@ app.innerHTML = `
 const sdkInput = element<HTMLInputElement>("sdk-path");
 const packInput = element<HTMLInputElement>("pack-path");
 const ccsInput = element<HTMLInputElement>("ccs-path");
+const ccsPicker = element<HTMLElement>("ccs-picker");
+const ccsChoice = element<HTMLSelectElement>("ccs-choice");
 const keilInput = element<HTMLInputElement>("keil-path");
 const sysconfigInput = element<HTMLInputElement>("sysconfig-path");
 const projectInput = element<HTMLInputElement>("project-path");
@@ -504,6 +522,17 @@ toolSearchDepth.addEventListener("change", exclusive(async () => {
   environment = null;
   setupEnvironment = null;
   if (inspection || appMode === "setup") await detectEnvironment();
+}));
+
+// 切换 CCS 就是往输入框里填一个路径再重新检测，走和「浏览」完全相同的通路。
+ccsChoice.addEventListener("change", exclusive(async () => {
+  const chosen = ccsChoice.value;
+  if (!chosen) return;
+  await discardSourceValidation();
+  ccsInput.value = chosen;
+  saveSetting("ccsPath", chosen);
+  environment = null;
+  if (inspection) await detectEnvironment();
 }));
 
 const environmentPathInputs: Array<[HTMLInputElement, string]> = [
@@ -823,6 +852,35 @@ async function detectKeilEnvironment(): Promise<void> {
   }
 }
 
+/// 装了多套 CCS 时把它们渲染成下拉项；只有一套（或一套都没有）时整块隐藏。
+function renderCcsPicker(found: EnvironmentDiscovery): void {
+  const installations = found.ccsInstallations ?? [];
+  ccsPicker.hidden = installations.length < 2;
+  if (ccsPicker.hidden) {
+    ccsChoice.replaceChildren();
+    return;
+  }
+  // 当前选中的是哪一套：用输入框里的路径去前缀匹配，匹配不上就留空表示「自定义」。
+  const current = ccsInput.value.trim().toLowerCase().replace(/\//g, "\\");
+  const options = installations.map((item) => {
+    const option = document.createElement("option");
+    option.value = item.path;
+    option.textContent = item.name;
+    return option;
+  });
+  const matched = installations.find((item) =>
+    current.startsWith(item.path.toLowerCase().replace(/\//g, "\\")),
+  );
+  if (!matched) {
+    const custom = document.createElement("option");
+    custom.value = "";
+    custom.textContent = "（手动指定）";
+    options.unshift(custom);
+  }
+  ccsChoice.replaceChildren(...options);
+  ccsChoice.value = matched ? matched.path : "";
+}
+
 function renderEnvironment(found: EnvironmentDiscovery): void {
   const pack = inspection?.kind === "ccs"
     ? found.packName
@@ -841,6 +899,7 @@ function renderEnvironment(found: EnvironmentDiscovery): void {
   resourceResult.className = `inline-result ${ready ? "success" : "error"} resource-result`;
   packDownloadButton.hidden = found.packInstalled || !found.packDownloadUrl;
   resourceResult.replaceChildren(resultDot(), textBlock("p", lines.join("\n")), packDownloadButton);
+  renderCcsPicker(found);
 }
 
 function renderKeilEnvironment(found: KeilEnvironmentDiscovery): void {

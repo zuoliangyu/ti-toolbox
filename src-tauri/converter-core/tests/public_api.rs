@@ -10,7 +10,7 @@ use std::time::SystemTime;
 
 use ti_toolbox_core::{
     cleanup_validation_copy, detect_project, inspect_project, BuildValidationReport,
-    ConversionReport, ConversionRequest, EnvironmentDiscovery, EnvironmentRequest,
+    CcsInstallation, ConversionReport, ConversionRequest, EnvironmentDiscovery, EnvironmentRequest,
     KeilEnvironmentDiscovery, KeilEnvironmentRequest, KeilSysConfigRequest, KeilSysConfigResult,
     ProjectFile, ProjectInspection, ProjectKind, ResourceInfo,
 };
@@ -158,10 +158,15 @@ fn environment_discovery_serializes_with_camel_case_keys() {
         keil_executable: None,
         sysconfig_path: None,
         sysconfig_executable: None,
+        ccs_installations: vec![CcsInstallation {
+            path: r"D:\ti\ccs2100".into(),
+            name: "ccs2100".into(),
+        }],
         warnings: vec![],
     };
+    let json = serde_json::to_value(&discovery).unwrap();
     assert_keys(
-        &serde_json::to_value(&discovery).unwrap(),
+        &json,
         &[
             "projectKind",
             "device",
@@ -178,9 +183,12 @@ fn environment_discovery_serializes_with_camel_case_keys() {
             "keilExecutable",
             "sysconfigPath",
             "sysconfigExecutable",
+            "ccsInstallations",
             "warnings",
         ],
     );
+    // 前端拿 path 填输入框、拿 name 当下拉项文本，两个字段名都不能漂。
+    assert_keys(&json["ccsInstallations"][0], &["path", "name"]);
 }
 
 #[test]

@@ -129,6 +129,11 @@ select { cursor: pointer; }
 /* 输入框里填着路径、后端却没找到它——多半是 localStorage 恢复的旧路径，
    目录已经被删掉或移动盘符变了。标出来，否则界面一边填着值一边红着「未找到」。 */
 input.is-stale { border-color: var(--amber); }
+/* 只在装了多套 CCS 时出现，紧跟在 CCS 路径输入框下面。 */
+.ccs-picker { display: flex; align-items: center; gap: 7px; margin-top: 7px; }
+.ccs-picker[hidden] { display: none; }
+.ccs-picker > label { margin: 0; color: var(--muted); font-size: 9px; font-weight: 400; white-space: nowrap; }
+.ccs-picker > select { flex: 1; min-width: 0; }
 .safety-note { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-top: 8px; color: var(--muted); font-size: 9px; }
 .primary { width: 100%; min-height: 41px; border-color: #ff756c; color: white; background: var(--red); }
 .primary:hover:not(:disabled) { border-color: #ff9b95; background: #d93b32; }

@@ -117,7 +117,23 @@ pub struct EnvironmentDiscovery {
     pub keil_executable: Option<String>,
     pub sysconfig_path: Option<String>,
     pub sysconfig_executable: Option<String>,
+    /// 默认位置下发现的全部 CCS 安装，供界面做下拉切换。
+    ///
+    /// 自动检测本身是「先找到先用」、不按版本挑最新——CCS 12 建的工程通常还得用
+    /// CCS 12 打开，替用户猜「最新的就是对的」反而更容易错。既然扫的时候已经把
+    /// 它们都找出来了，就一并回传让用户自己选，比只丢一句警告有用。
+    pub ccs_installations: Vec<CcsInstallation>,
     pub warnings: Vec<String>,
+}
+
+/// 一套被识别出来的 CCS 安装。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CcsInstallation {
+    /// 安装根目录，选中后直接填进「CCS 安装目录」输入框。
+    pub path: String,
+    /// 目录名，例如 `ccs1281`、`ccs2100`，用作下拉项的显示文本。
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -205,6 +221,8 @@ pub fn discover_environment(request: &EnvironmentRequest) -> Result<EnvironmentD
             "未找到 CCS；仍可生成目标工程，但不能执行目标构建验证".into()
         });
     }
+    // 不管用户有没有手动指定都列出来：装了多套时界面用它渲染下拉框，随时可以切换。
+    let ccs_installations = list_ccs_installations();
     let keil = discover_keil(&request.keil_path, request.search_depth);
     if keil.is_none() {
         warnings.push(if inspection.kind == ProjectKind::Keil {
@@ -269,6 +287,7 @@ pub fn discover_environment(request: &EnvironmentRequest) -> Result<EnvironmentD
         sysconfig_executable: sysconfig
             .as_ref()
             .map(|path| path_text(&sysconfig_cli_executable(path))),
+        ccs_installations,
         warnings,
     })
 }
@@ -300,6 +319,16 @@ pub fn discover_keil_environment(
             "未找到带图形界面的 SysConfig（需包含 sysconfig_gui.bat）；一键配置前需要手动选择或独立安装"
                 .into(),
         );
+    } else if request.sysconfig_path.trim().is_empty() && list_ccs_installations().len() > 1 {
+        // 一键配置这条路径上没有 CCS 输入框，也就没法用下拉切换，只能说清来源。
+        // 这条路径上没有 CCS 输入框，SysConfig 却是顺着自动找到的那套 CCS 挑出来的。
+        // 装了多套 CCS 时说清它来自哪里——用户要换的话直接改 SysConfig 路径即可。
+        if let Some(path) = sysconfig.as_ref() {
+            warnings.push(format!(
+                "检测到多套 CCS，当前 SysConfig 取自 {}；如需使用其他版本，请直接指定 SysConfig 根目录。",
+                path_text(path)
+            ));
+        }
     }
     let keil_root = keil
         .as_ref()
@@ -366,6 +395,44 @@ fn discover_ccs(selected: &str, depth: u8) -> Option<PathBuf> {
     tool_install_roots("ti")
         .into_iter()
         .find_map(|path| locate_ccs_server(&path, DEFAULT_ROOT_SEARCH_DEPTH).ok())
+}
+
+/// 列出默认根下所有能识别出的 CCS 安装（按目录名排序，去重）。
+///
+/// 自动检测本身仍然是「先找到先用」、不按版本挑：「最新」未必是用户想要的，
+/// CCS 12 建的工程通常还得用 CCS 12 打开。既然这里已经把它们都找出来了，就一并
+/// 回传给界面做下拉切换，让用户自己选。
+fn list_ccs_installations() -> Vec<CcsInstallation> {
+    let mut found = Vec::new();
+    for root in tool_install_roots("ti") {
+        let Ok(entries) = fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            // 每个安装根下最多认一个入口，避免同一套 CCS 因为 eclipse\ 和 theia\
+            // 各有一个可执行文件而被数成两套。
+            if locate_ccs_server(&path, DEFAULT_ROOT_SEARCH_DEPTH).is_ok() {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+        .into_iter()
+        .map(|path| CcsInstallation {
+            name: path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("CCS")
+                .to_string(),
+            path: path_text(&path),
+        })
+        .collect()
 }
 
 fn discover_keil(selected: &str, depth: u8) -> Option<PathBuf> {
@@ -4873,6 +4940,34 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
         );
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 自动检测「先找到先用」不按版本挑（CCS 12 建的工程通常还得用 CCS 12 打开），
+    /// 所以要把发现的全部安装回传给界面做下拉切换，让用户自己选。
+    ///
+    /// 这条不依赖本机装了什么：只校验回传结构本身是否自洽。
+    #[test]
+    fn reports_every_discovered_ccs_installation_for_the_picker() {
+        let installations = list_ccs_installations();
+        for item in &installations {
+            assert!(!item.path.is_empty(), "{item:?}");
+            assert!(!item.name.is_empty(), "{item:?}");
+            // name 必须是 path 的最后一段，界面直接拿它当下拉项文本。
+            assert!(
+                item.path.replace('/', "\\").ends_with(&item.name),
+                "name 应当是 path 的目录名：{item:?}"
+            );
+            assert!(
+                Path::new(&item.path).is_dir(),
+                "回传了不存在的目录：{item:?}"
+            );
+        }
+        // 同一套 CCS 不能因为 eclipse\ 和 theia\ 各有一个可执行文件而被数成两套。
+        let mut paths: Vec<&str> = installations.iter().map(|i| i.path.as_str()).collect();
+        let before = paths.len();
+        paths.sort_unstable();
+        paths.dedup();
+        assert_eq!(before, paths.len(), "回传了重复的安装：{installations:?}");
     }
 
     /// 单 Target 工程不该冒出多 Target 的警告。
