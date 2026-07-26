@@ -68,6 +68,7 @@ fn project_inspection_serializes_with_camel_case_keys() {
             path: "main.c".into(),
             group: "App".into(),
             file_type: "1".into(),
+            excluded: false,
         }],
         include_paths: vec!["include".into()],
         defines: vec!["__MSPM0G3507__".into()],
@@ -87,7 +88,10 @@ fn project_inspection_serializes_with_camel_case_keys() {
             "warnings",
         ],
     );
-    assert_keys(&json["files"][0], &["path", "group", "fileType"]);
+    assert_keys(
+        &json["files"][0],
+        &["path", "group", "fileType", "excluded"],
+    );
 }
 
 #[test]

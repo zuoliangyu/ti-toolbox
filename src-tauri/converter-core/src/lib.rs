@@ -33,6 +33,12 @@ pub struct ProjectFile {
     pub path: String,
     pub group: String,
     pub file_type: String,
+    /// 在源工程里被显式排除出构建（Keil 的 `<IncludeInBuild>0`、CCS 的 `excluding`）。
+    ///
+    /// 互斥实现（lcd_st7789.c / lcd_ili9341.c 这种）靠它区分，两边一起进构建会重复定义。
+    /// 文件仍然复制过去，只是在目标工程里同样标成不参与构建。
+    #[serde(default)]
+    pub excluded: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1841,6 +1847,8 @@ struct CopiedFile {
     relative: String,
     group: String,
     file_type: String,
+    /// 见 [`ProjectFile::excluded`]：源工程里显式排除出构建的文件，目标工程里同样标记。
+    excluded: bool,
 }
 
 fn ensure_output_available(output: &Path) -> Result<(), String> {
@@ -1934,6 +1942,7 @@ fn copy_project_sources(
             relative: relative.to_string_lossy().replace('\\', "/"),
             group: file.group.clone(),
             file_type: file.file_type.clone(),
+            excluded: file.excluded,
         });
     }
     if inspection.kind == ProjectKind::Ccs && inspection.target_kind == ProjectKind::Keil {
@@ -2035,6 +2044,8 @@ fn include_ccs_sysconfig_outputs(
             relative: relative.to_string_lossy().replace('\\', "/"),
             group: "SysConfig".into(),
             file_type: file_type.into(),
+            // SysConfig 生成的配置必须参与构建，否则工程链接不起来。
+            excluded: false,
         });
     }
     Ok(())
@@ -2378,9 +2389,11 @@ fn generate_ccs(
             .attributes
             .insert("path".into(), file.relative.clone());
         element.attributes.insert("action".into(), "copy".into());
+        // 原先无条件写 "false"，把源工程里显式排除的文件强行拉进构建——互斥实现
+        // （lcd_st7789.c / lcd_ili9341.c 这种）会一起编译，链接报重复定义。
         element
             .attributes
-            .insert("excludeFromBuild".into(), "false".into());
+            .insert("excludeFromBuild".into(), file.excluded.to_string());
         let open = !opened && file.file_type == "source";
         element
             .attributes
@@ -2435,13 +2448,16 @@ fn replace_keil_groups(
                     .unwrap_or(&file.relative),
                 &file.relative,
                 keil_file_type(&file.relative, &file.file_type),
+                file.excluded,
             )));
         }
         if name == "Device" {
+            // 启动文件是从 SDK 模板带过来的，必然参与构建。
             list.children.push(XMLNode::Element(keil_file_element(
                 startup_name,
                 startup_name,
                 "2",
+                false,
             )));
         }
         group.children.push(XMLNode::Element(list));
@@ -2450,7 +2466,7 @@ fn replace_keil_groups(
     Ok(())
 }
 
-fn keil_file_element(name: &str, path: &str, file_type: &str) -> Element {
+fn keil_file_element(name: &str, path: &str, file_type: &str, excluded: bool) -> Element {
     let mut file = Element::new("File");
     file.children
         .push(XMLNode::Element(text_element("FileName", name)));
@@ -2460,6 +2476,17 @@ fn keil_file_element(name: &str, path: &str, file_type: &str) -> Element {
         "FilePath",
         &path.replace('/', "\\"),
     )));
+    // 只有被排除的文件才写这段。Keil 自己也只给改过的条目写 <IncludeInBuild>，
+    // 给每个文件都塞一份会让生成的 .uvprojx 和 Keil 手写的差异变大、不好 diff。
+    if excluded {
+        let mut common = Element::new("CommonProperty");
+        common
+            .children
+            .push(XMLNode::Element(text_element("IncludeInBuild", "0")));
+        let mut option = Element::new("FileOption");
+        option.children.push(XMLNode::Element(common));
+        file.children.push(XMLNode::Element(option));
+    }
     file
 }
 
@@ -2715,9 +2742,29 @@ fn inspect_keil(_path: &Path) -> Result<ProjectInspection, String> {
     } else {
         uvprojx.parent().unwrap_or(Path::new("."))
     };
+    // TargetName / Device / Define / IncludePath 上面都是用 find_element 取的，深度优先
+    // 只拿第一个 <Target>。但文件清单原先从根节点递归收集，会命中**每一个** Target 下的
+    // <Groups>——Bootloader + App 这类多 Target 工程，两套源码会被压进同一个 CCS 工程，
+    // 链接报重复符号，而且全程没有任何提示。这里把收集范围收窄到同一个 Target。
+    let targets = collect_target_elements(&xml);
     let mut files = Vec::new();
-    collect_keil_groups(&xml, &uvprojx, selected_root, &mut files);
     let mut warnings = Vec::new();
+    match targets.first() {
+        Some(target) => collect_keil_groups(target, &uvprojx, selected_root, &mut files),
+        // 没有 <Target> 节点的畸形工程：退回原来的全树扫描，至少别把文件全丢了。
+        None => collect_keil_groups(&xml, &uvprojx, selected_root, &mut files),
+    }
+    if targets.len() > 1 {
+        let names: Vec<String> = targets
+            .iter()
+            .map(|target| child_text(target, "TargetName").unwrap_or_else(|| "(未命名)".into()))
+            .collect();
+        warnings.push(format!(
+            "该 Keil 工程有 {} 个 Target（{}），只转换第一个「{name}」；其余 Target 的源文件和配置不会带过来",
+            targets.len(),
+            names.join("、"),
+        ));
+    }
     // `.uvprojx` 的 <Groups> 里几乎只列 .c/.s，头文件通常一个都不列——Keil 靠 IncludePath
     // 找它们。而 copy_project_sources 只复制清单里的条目，于是转出来的 CCS 工程里一个
     // 头文件都没有，导入后满屏 "could not open source file"，转换本身却报「成功」。
@@ -2855,6 +2902,8 @@ fn collect_keil_headers(root: &Path, existing: &[ProjectFile]) -> Result<Vec<Pro
                 path: relative,
                 group: source_group("header").into(),
                 file_type: "header".into(),
+                // 头文件不参与构建，excluded 对它没有意义。
+                excluded: false,
             });
         }
         Ok(())
@@ -2871,6 +2920,45 @@ fn collect_keil_headers(root: &Path, existing: &[ProjectFile]) -> Result<Vec<Pro
     Ok(found)
 }
 
+/// 按文档顺序收集 `.uvprojx` 里所有的 `<Target>` 节点。
+///
+/// 用来判断工程是不是多 Target，以及把文件收集限制在第一个 Target 内——
+/// 其余字段（TargetName / Device / Define / IncludePath）本来就只取第一个。
+fn collect_target_elements(element: &Element) -> Vec<&Element> {
+    fn visit<'a>(element: &'a Element, found: &mut Vec<&'a Element>) {
+        if element.name == "Target" {
+            found.push(element);
+            // Target 不会嵌套 Target，命中之后不必再往下走。
+            return;
+        }
+        for child in &element.children {
+            if let XMLNode::Element(child) = child {
+                visit(child, found);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    visit(element, &mut found);
+    found
+}
+
+/// 读 `<File>` / `<Group>` 上的 `<IncludeInBuild>` 标记。
+///
+/// Keil 把它埋在 `FileOption`/`GroupOption` → `CommonProperty` 下面，只有被用户显式
+/// 改过的条目才会写出来，所以「没有这个节点」= 参与构建，用 `None` 表示、由调用方
+/// 决定回退到什么默认值。取值 `0` 为排除，其余（通常是 `1`）为参与。
+///
+/// 只在当前节点的 Option 子树里找，不能用全树搜索：`<Group>` 下面就是各个 `<File>`，
+/// 全树搜会把某个文件的标记当成整个 Group 的。
+fn keil_include_in_build(element: &Element) -> Option<bool> {
+    let option = element
+        .get_child("FileOption")
+        .or_else(|| element.get_child("GroupOption"))?;
+    let common = option.get_child("CommonProperty")?;
+    let value = child_text(common, "IncludeInBuild")?;
+    Some(value.trim() != "0")
+}
+
 fn collect_keil_groups(
     element: &Element,
     uvprojx: &Path,
@@ -2879,6 +2967,9 @@ fn collect_keil_groups(
 ) {
     if element.name == "Group" {
         let group = child_text(element, "GroupName").unwrap_or_else(|| "Source".into());
+        // 整个 Group 被排除时，Keil 把 <IncludeInBuild>0 写在 GroupOption 下面，
+        // 组里的文件各自不再重复标注，所以要先取出来当作默认值。
+        let group_excluded = keil_include_in_build(element) == Some(false);
         if let Some(file_list) = element.get_child("Files") {
             for child in &file_list.children {
                 let XMLNode::Element(file) = child else {
@@ -2909,6 +3000,10 @@ fn collect_keil_groups(
                     path: display,
                     group: group.clone(),
                     file_type: kind.into(),
+                    // 文件自己的标注优先于所在 Group 的默认值。
+                    excluded: keil_include_in_build(file)
+                        .map(|included| !included)
+                        .unwrap_or(group_excluded),
                 });
             }
         }
@@ -3039,6 +3134,10 @@ fn collect_local_sources(
             path: relative,
             group: source_group(kind).into(),
             file_type: kind.into(),
+            // CCS 方向对被排除的源文件是直接不收（上面那个 continue），走到这里的
+            // 一定参与构建。和 Keil 方向「复制但标记」的处理不同，但两者都能避免
+            // 互斥实现同时进构建。
+            excluded: false,
         });
     }
     Ok(())
@@ -3117,6 +3216,11 @@ fn collect_projectspec_files(project: &Element, projectspec: &Path, files: &mut 
             path: path.replace('\\', "/"),
             group: source_group(kind).into(),
             file_type: kind.into(),
+            // .projectspec 用 excludeFromBuild="true" 表达同一件事，缺省为参与构建。
+            excluded: element
+                .attributes
+                .get("excludeFromBuild")
+                .is_some_and(|value| value.eq_ignore_ascii_case("true")),
         });
     }
 }
@@ -3786,11 +3890,13 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
                     relative: "src/empty.syscfg".into(),
                     group: "SysConfig".into(),
                     file_type: "syscfg".into(),
+                    excluded: false,
                 },
                 CopiedFile {
                     relative: "src/generated/ti_msp_dl_config.h".into(),
                     group: "SysConfig".into(),
                     file_type: "header".into(),
+                    excluded: false,
                 },
             ],
         )
@@ -3973,6 +4079,133 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
             headers.iter().filter(|path| **path == "listed.h").count(),
             1,
             "Group 已列出的头文件不该重复收集：{headers:?}"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 回归：文件清单原先从根节点递归收集，会命中每一个 Target 下的 <Groups>。
+    /// Bootloader + App 这类多 Target 工程，两套源码被压进同一个 CCS 工程，链接报
+    /// 重复符号，而且全程没有任何提示——其余字段却只取第一个 Target，自相矛盾。
+    #[test]
+    fn converts_only_the_first_target_of_a_multi_target_keil_project() {
+        let root = temp_dir("keil-multi-target");
+        fs::write(root.join("app_main.c"), "int main(void){return 0;}").unwrap();
+        fs::write(root.join("boot_main.c"), "int main(void){return 1;}").unwrap();
+        fs::write(
+            root.join("Multi.uvprojx"),
+            r#"<Project><Targets>
+                <Target><TargetName>App</TargetName><TargetOption><TargetCommonOption><Device>MSPM0G3507</Device></TargetCommonOption></TargetOption><Groups><Group><GroupName>App</GroupName><Files><File><FileName>app_main.c</FileName><FileType>1</FileType><FilePath>app_main.c</FilePath></File></Files></Group></Groups></Target>
+                <Target><TargetName>Bootloader</TargetName><TargetOption><TargetCommonOption><Device>MSPM0G3507</Device></TargetCommonOption></TargetOption><Groups><Group><GroupName>Boot</GroupName><Files><File><FileName>boot_main.c</FileName><FileType>1</FileType><FilePath>boot_main.c</FilePath></File></Files></Group></Groups></Target>
+            </Targets></Project>"#,
+        )
+        .unwrap();
+
+        let result = inspect_project(&root).unwrap();
+        let sources: Vec<&str> = result
+            .files
+            .iter()
+            .filter(|file| file.file_type == "source")
+            .map(|file| file.path.as_str())
+            .collect();
+
+        assert!(sources.contains(&"app_main.c"), "{sources:?}");
+        assert!(
+            !sources.contains(&"boot_main.c"),
+            "第二个 Target 的源文件被一起收进来了，会链接报重复符号：{sources:?}"
+        );
+        assert_eq!(result.name, "App");
+
+        let warnings = result.warnings.join("\n");
+        assert!(warnings.contains("2 个 Target"), "{warnings}");
+        assert!(warnings.contains("Bootloader"), "{warnings}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 回归：generate_ccs 原先无条件写 excludeFromBuild="false"，而 collect_keil_groups
+    /// 从来不看 <IncludeInBuild>。互斥实现（lcd_st7789.c / lcd_ili9341.c 这种）会被一起
+    /// 拉进构建，链接报重复定义。
+    #[test]
+    fn carries_keil_include_in_build_flags_over_to_ccs() {
+        let root = temp_dir("e2e-include-in-build");
+        let sdk = synthetic_sdk(&root, "MSPM0G3507");
+        let project = root.join("keil_project");
+        fs::create_dir_all(&project).unwrap();
+        for name in ["main.c", "lcd_st7789.c", "lcd_ili9341.c", "legacy.c"] {
+            fs::write(project.join(name), "int x;").unwrap();
+        }
+        // lcd_ili9341.c 被单独排除；Legacy 整个组被排除。
+        fs::write(
+            project.join("Blinky.uvprojx"),
+            r#"<Project><Targets><Target><TargetName>Blinky</TargetName><TargetOption><TargetCommonOption><Device>MSPM0G3507</Device></TargetCommonOption></TargetOption><Groups>
+                <Group><GroupName>App</GroupName><Files>
+                    <File><FileName>main.c</FileName><FileType>1</FileType><FilePath>main.c</FilePath></File>
+                    <File><FileName>lcd_st7789.c</FileName><FileType>1</FileType><FilePath>lcd_st7789.c</FilePath></File>
+                    <File><FileName>lcd_ili9341.c</FileName><FileType>1</FileType><FilePath>lcd_ili9341.c</FilePath><FileOption><CommonProperty><IncludeInBuild>0</IncludeInBuild></CommonProperty></FileOption></File>
+                </Files></Group>
+                <Group><GroupName>Legacy</GroupName><GroupOption><CommonProperty><IncludeInBuild>0</IncludeInBuild></CommonProperty></GroupOption><Files>
+                    <File><FileName>legacy.c</FileName><FileType>1</FileType><FilePath>legacy.c</FilePath></File>
+                </Files></Group>
+            </Groups></Target></Targets></Project>"#,
+        )
+        .unwrap();
+
+        let inspection = inspect_project(&project).unwrap();
+        let excluded_of = |name: &str| {
+            inspection
+                .files
+                .iter()
+                .find(|file| file.path.ends_with(name))
+                .unwrap_or_else(|| panic!("{name} 不在清单里"))
+                .excluded
+        };
+        assert!(!excluded_of("main.c"));
+        assert!(!excluded_of("lcd_st7789.c"));
+        assert!(excluded_of("lcd_ili9341.c"), "文件级 IncludeInBuild 没读到");
+        assert!(excluded_of("legacy.c"), "组级 IncludeInBuild 没读到");
+
+        // 走完整转换，确认标记写进了 .projectspec。
+        let output = root.join("output");
+        let report = convert_project(&ConversionRequest {
+            project_path: project.to_string_lossy().into_owned(),
+            sdk_path: sdk.to_string_lossy().into_owned(),
+            pack_path: String::new(),
+            sysconfig_path: String::new(),
+            output_path: output.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+        let spec = report
+            .generated_files
+            .iter()
+            .find(|path| path.ends_with(".projectspec"))
+            .unwrap();
+        let text = fs::read_to_string(output.join(spec)).unwrap();
+        for line in text.lines().filter(|line| line.contains("<file")) {
+            let excluded = line.contains(r#"excludeFromBuild="true""#);
+            if line.contains("lcd_ili9341.c") || line.contains("legacy.c") {
+                assert!(excluded, "被排除的文件没有标记：{line}");
+            } else if line.contains("main.c") || line.contains("lcd_st7789.c") {
+                assert!(!excluded, "参与构建的文件被误标成排除：{line}");
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 单 Target 工程不该冒出多 Target 的警告。
+    #[test]
+    fn does_not_warn_about_targets_for_a_single_target_project() {
+        let root = temp_dir("keil-single-target");
+        fs::write(root.join("main.c"), "int main(void){return 0;}").unwrap();
+        fs::write(
+            root.join("Solo.uvprojx"),
+            r#"<Project><Targets><Target><TargetName>Solo</TargetName><TargetOption><TargetCommonOption><Device>MSPM0G3507</Device></TargetCommonOption></TargetOption><Groups><Group><GroupName>App</GroupName><Files><File><FileName>main.c</FileName><FileType>1</FileType><FilePath>main.c</FilePath></File></Files></Group></Groups></Target></Targets></Project>"#,
+        )
+        .unwrap();
+
+        let result = inspect_project(&root).unwrap();
+        assert!(
+            !result.warnings.iter().any(|value| value.contains("Target")),
+            "{:?}",
+            result.warnings
         );
         fs::remove_dir_all(root).unwrap();
     }

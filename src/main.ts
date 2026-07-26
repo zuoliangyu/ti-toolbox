@@ -53,6 +53,8 @@ interface ProjectFile {
   path: string;
   group: string;
   fileType: string;
+  /** 在源工程里被显式排除出构建（Keil 的 IncludeInBuild=0、CCS 的 excluding）。 */
+  excluded: boolean;
 }
 
 interface ProjectInspection {
@@ -1073,7 +1075,14 @@ function renderInspection(result: ProjectInspection): void {
     metric("转换方向", `${kindLabel(result.kind)} → ${kindLabel(result.targetKind)}`),
     metric("工程文件", String(result.files.length)),
   );
-  const preview = result.files.slice(0, 6).map((file) => file.path).join("  ·  ");
+  // 被排除的文件会照常复制过去，但在目标工程里同样不参与构建。数量单独标出来，
+  // 否则用户只看到「工程文件 12」，不知道其中有几个是不编译的。
+  const excluded = result.files.filter((file) => file.excluded).length;
+  if (excluded) details.append(metric("不参与构建", String(excluded)));
+  const preview = result.files
+    .slice(0, 6)
+    .map((file) => (file.excluded ? `${file.path}（不参与构建）` : file.path))
+    .join("  ·  ");
   const files = textBlock("p", preview || "没有识别到源文件");
   files.className = "file-preview";
   inspectionView.replaceChildren(details, files);
