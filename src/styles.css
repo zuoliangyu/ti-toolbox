@@ -119,6 +119,9 @@ select { cursor: pointer; }
 .terminal-panel > header > div { display: flex; align-items: center; gap: 9px; }
 .terminal-panel > header strong { font-size: 11px; }
 .terminal-panel > header button { min-height: 28px; border-color: transparent; color: var(--muted); background: transparent; }
+/* 取消是构建跑起来之后唯一还能点的按钮，用琥珀色和旁边的「清空」区分开。 */
+.terminal-panel > header #cancel-build { color: var(--amber); border-color: #4a3c22; }
+.terminal-panel > header #cancel-build:disabled { color: var(--muted); border-color: transparent; }
 .log-dot, .terminal-panel footer i { width: 8px; height: 8px; border-radius: 50%; background: var(--green); }
 #terminal-log { overflow: auto; margin: 0; padding: 18px; color: #cfd6dd; background: transparent; font-size: 11px; line-height: 1.85; white-space: pre-wrap; }
 .terminal-panel > footer { display: flex; align-items: center; gap: 20px; border-top: 1px solid #25292e; padding: 0 13px; color: #78838d; background: #131619; font: 9px "Cascadia Code", Consolas, monospace; }

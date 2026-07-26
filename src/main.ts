@@ -271,7 +271,10 @@ app.innerHTML = `
     <section class="terminal-panel" aria-label="运行日志">
       <header>
         <div><span class="log-dot"></span><strong id="log-title">转换与构建日志</strong></div>
-        <button type="button" id="clear-log">清空</button>
+        <div class="terminal-actions">
+          <button type="button" id="cancel-build" hidden>取消构建</button>
+          <button type="button" id="clear-log">清空</button>
+        </div>
       </header>
       <pre id="terminal-log" aria-live="polite">READY  等待操作</pre>
       <footer><span><i></i><b id="terminal-state">就绪</b></span><span id="terminal-context">CCS ↔ Keil</span><span>本机操作</span></footer>
@@ -312,12 +315,17 @@ const sysconfigLabel = element<HTMLElement>("sysconfig-label");
 const aboutDialog = element<HTMLDialogElement>("about-dialog");
 const resourcesDialog = element<HTMLDialogElement>("resources-dialog");
 const terminalLog = element<HTMLPreElement>("terminal-log");
+const cancelBuildButton = element<HTMLButtonElement>("cancel-build");
 const terminalState = element<HTMLElement>("terminal-state");
 const terminalContext = element<HTMLElement>("terminal-context");
 const logTitle = element<HTMLElement>("log-title");
 const workspace = element<HTMLElement>("app-workspace");
 const workspaceHeader = element<HTMLElement>("workspace-header");
 const workspaceResizer = element<HTMLElement>("workspace-resizer");
+
+/// 与 converter-core 的 `BUILD_CANCELLED` 必须逐字相同：靠它把「用户主动取消」
+/// 和真正的构建失败区分开，改这里就要同步改 converter-core/src/lib.rs。
+const BUILD_CANCELLED = "构建已被用户取消";
 
 let environment: EnvironmentDiscovery | null = null;
 let setupEnvironment: KeilEnvironmentDiscovery | null = null;
@@ -328,8 +336,12 @@ let sourceValidatedPath = "";
 let sourceValidationFailed = false;
 let conversionProjectPath = "";
 let sourceCleanupPath: string | null = null;
-let activeBuildOperation = "";
-let liveLogView: HTMLPreElement | null = null;
+/// 实时日志只接收这个 id 的 chunk。构建结束后**不清空**——见 build-log 的监听。
+let logOperation = "";
+/// 当前可取消的构建；没有构建在跑时是空串。
+let runningBuild = "";
+/// 同一时刻只允许跑一个会改状态的动作，见 [`exclusive`]。
+let running = false;
 
 sdkInput.value = setting("sdkPath");
 packInput.value = setting("packPath");
@@ -348,19 +360,21 @@ void getVersion()
   });
 
 void listen<[string, string]>("build-log", ({ payload: [operationId, chunk] }) => {
-  if (operationId !== activeBuildOperation || !liveLogView) return;
-  liveLogView.textContent += chunk;
-  liveLogView.scrollTop = liveLogView.scrollHeight;
+  // 只比对 id，不管构建是否已经结束：invoke 的 Promise resolve 之后，最后几个 chunk
+  // 往往还排在事件队列里。原先在 finally 里立刻把标记清掉，于是构建收尾前那几行
+  // ——常常正是报错那几行——永远进不了实时日志。下一次构建换了新 id，
+  // 上一次的迟到事件自然就被丢掉了。
+  if (operationId !== logOperation) return;
+  appendToLog(chunk);
 });
 
-modeConvertButton.addEventListener("click", () => setMode("convert"));
-modeSetupButton.addEventListener("click", () => setMode("setup"));
+modeConvertButton.addEventListener("click", exclusive(() => setMode("convert")));
+modeSetupButton.addEventListener("click", exclusive(() => setMode("setup")));
 element("direction-ccs").addEventListener("click", () => element<HTMLButtonElement>("pick-project").click());
 element("direction-keil").addEventListener("click", () => element<HTMLButtonElement>("pick-project").click());
-element("clear-log").addEventListener("click", () => {
-  terminalLog.textContent = "";
-});
-element("check-update").addEventListener("click", () => void checkForUpdates(true));
+element("clear-log").addEventListener("click", clearLog);
+cancelBuildButton.addEventListener("click", cancelRunningBuild);
+element("check-update").addEventListener("click", exclusive(() => checkForUpdates(true)));
 element("show-resources").addEventListener("click", () => resourcesDialog.showModal());
 element("show-about").addEventListener("click", () => aboutDialog.showModal());
 element("tutorial-bilibili").addEventListener("click", () => void openExternalLink("https://www.bilibili.com/video/BV1uB376hEBL/"));
@@ -388,7 +402,7 @@ workspaceResizer.addEventListener("keydown", (event) => {
   setWorkspacePanelWidth(workspaceHeader.getBoundingClientRect().width + (event.key === "ArrowLeft" ? -20 : 20));
 });
 
-element("pick-sdk").addEventListener("click", async () => {
+element("pick-sdk").addEventListener("click", exclusive(async () => {
   const selected = await open({ directory: true, multiple: false, defaultPath: sdkInput.value || undefined });
   if (typeof selected === "string") {
     await discardSourceValidation();
@@ -398,9 +412,9 @@ element("pick-sdk").addEventListener("click", async () => {
     setupEnvironment = null;
     if (inspection || appMode === "setup") await detectEnvironment();
   }
-});
+}));
 
-element("pick-pack").addEventListener("click", async () => {
+element("pick-pack").addEventListener("click", exclusive(async () => {
   const selected = await open({
     multiple: false,
     defaultPath: packInput.value || undefined,
@@ -414,9 +428,9 @@ element("pick-pack").addEventListener("click", async () => {
     setupEnvironment = null;
     if (inspection || appMode === "setup") await detectEnvironment();
   }
-});
+}));
 
-element("pick-ccs").addEventListener("click", async () => {
+element("pick-ccs").addEventListener("click", exclusive(async () => {
   const selected = await open({ directory: true, multiple: false, defaultPath: ccsInput.value || undefined });
   if (typeof selected === "string") {
     await discardSourceValidation();
@@ -425,9 +439,9 @@ element("pick-ccs").addEventListener("click", async () => {
     environment = null;
     if (inspection) await detectEnvironment();
   }
-});
+}));
 
-element("pick-keil").addEventListener("click", async () => {
+element("pick-keil").addEventListener("click", exclusive(async () => {
   const selected = await open({ directory: true, multiple: false, defaultPath: keilInput.value || undefined });
   if (typeof selected === "string") {
     await discardSourceValidation();
@@ -437,9 +451,9 @@ element("pick-keil").addEventListener("click", async () => {
     setupEnvironment = null;
     if (inspection || appMode === "setup") await detectEnvironment();
   }
-});
+}));
 
-element("pick-sysconfig").addEventListener("click", async () => {
+element("pick-sysconfig").addEventListener("click", exclusive(async () => {
   const selected = await open({ directory: true, multiple: false, defaultPath: sysconfigInput.value || undefined });
   if (typeof selected === "string") {
     sysconfigInput.value = selected;
@@ -448,15 +462,15 @@ element("pick-sysconfig").addEventListener("click", async () => {
     setupEnvironment = null;
     if (inspection || appMode === "setup") await detectEnvironment();
   }
-});
+}));
 
-toolSearchDepth.addEventListener("change", async () => {
+toolSearchDepth.addEventListener("change", exclusive(async () => {
   await discardSourceValidation();
   saveSetting("toolSearchDepth", toolSearchDepth.value);
   environment = null;
   setupEnvironment = null;
   if (inspection || appMode === "setup") await detectEnvironment();
-});
+}));
 
 const environmentPathInputs: Array<[HTMLInputElement, string]> = [
   [sdkInput, "sdkPath"],
@@ -503,7 +517,7 @@ outputInput.addEventListener("change", () => {
   updateActionState();
 });
 
-element("pick-project").addEventListener("click", async () => {
+element("pick-project").addEventListener("click", exclusive(async () => {
   const selected = await open({ directory: true, multiple: false, defaultPath: projectInput.value || undefined });
   if (typeof selected === "string") {
     await discardSourceValidation();
@@ -514,9 +528,9 @@ element("pick-project").addEventListener("click", async () => {
     markStep("resource", "idle");
     await inspectProject();
   }
-});
+}));
 
-element("pick-output").addEventListener("click", async () => {
+element("pick-output").addEventListener("click", exclusive(async () => {
   const selected = await open({ directory: true, multiple: false, defaultPath: outputInput.value || undefined });
   if (typeof selected === "string") {
     outputInput.value = selected;
@@ -524,17 +538,42 @@ element("pick-output").addEventListener("click", async () => {
     showStatus("输出目录已设置", "目标工程将写入所选空目录。");
     updateActionState();
   }
-});
+}));
 
-element("inspect-project").addEventListener("click", inspectProject);
-detectEnvironmentButton.addEventListener("click", detectEnvironment);
-configureSysconfigButton.addEventListener("click", configureKeilSysconfig);
+element("inspect-project").addEventListener("click", exclusive(inspectProject));
+detectEnvironmentButton.addEventListener("click", exclusive(detectEnvironment));
+configureSysconfigButton.addEventListener("click", exclusive(configureKeilSysconfig));
 packDownloadButton.addEventListener("click", openPackDownload);
-validateSourceButton.addEventListener("click", validateSourceProject);
-ccsBuildMode.addEventListener("change", () => void discardSourceValidation());
-convertButton.addEventListener("click", convertProject);
+validateSourceButton.addEventListener("click", exclusive(validateSourceProject));
+ccsBuildMode.addEventListener("change", exclusive(discardSourceValidation));
+convertButton.addEventListener("click", exclusive(convertProject));
 setWorkspacePanelWidth(workspaceHeader.getBoundingClientRect().width);
-void setMode(appMode).then(() => checkForUpdates());
+// 启动序列也走同一把锁：界面一出来用户就点一下，否则会和初始的环境检测撞上。
+exclusive(async () => {
+  await setMode(appMode);
+  await checkForUpdates();
+})();
+
+/// 把一个会改状态的动作包成「同一时刻只跑一个」。
+///
+/// 光靠 setBusy 里的 disabled 不够：按钮从被点击到 setBusy(true) 生效之间还有一段
+/// 可点的窗口——inspectProject 先 `await discardSourceValidation()`，各个 pick-* 先
+/// `await open()` 等用户在文件对话框里选完。这段时间里再点一下，就会同时跑两份，
+/// 互相覆盖 inspection/environment，还会漏掉一个临时验证目录。
+function exclusive(action: () => Promise<void>): () => void {
+  return () => {
+    if (running) return;
+    running = true;
+    void (async () => {
+      try {
+        await action();
+      } finally {
+        running = false;
+        updateActionState();
+      }
+    })();
+  };
+}
 
 function setWorkspacePanelWidth(width: number): void {
   const min = 300;
@@ -823,6 +862,9 @@ async function validateSourceProject(): Promise<void> {
   if (!inspection || !sourceToolAvailable()) return;
   const ccsInPlace = ccsBuildMode.value === "in-place";
   if (inspection.kind === "ccs" && ccsInPlace && !window.confirm("原工程直接构建会执行 CCS Clean + Full Build，并更新源工程的 Debug、SysConfig 等构建产物。是否继续？")) return;
+  // 上一轮验证留下的临时副本要先删掉：下面会用新的 cleanupPath 覆盖 sourceCleanupPath，
+  // 旧路径一旦被覆盖就再没人认领它了，连着验证几次就在 %TEMP% 里堆一串工程副本。
+  await discardSourceValidation();
   setBusy(true, `正在执行 ${kindLabel(inspection.kind)} 构建验证`, inspection.kind === "ccs" ? `${ccsInPlace ? "在原工程" : "在临时副本"}执行 Clean + Full Build，再关闭未使用 section 消除进行严格链接…` : "调用 Keil 构建源工程…");
   try {
     const report = await runBuildValidation(projectInput.value, ccsInPlace);
@@ -846,8 +888,14 @@ async function validateSourceProject(): Promise<void> {
     sourceValidationFailed = false;
     conversionProjectPath = "";
     sourceCleanupPath = null;
-    markStep("project", "error");
-    showStatus("构建验证无法完成", errorMessage(error), true);
+    // 取消不是失败：临时副本已由后端的 ScopedDir 在退出时删掉，界面只要退回未验证状态。
+    if (isCancellation(error)) {
+      markStep("project", "idle");
+      showStatus("构建验证已取消", "源工程仍是未验证状态，可以调整设置后重新验证。");
+    } else {
+      markStep("project", "error");
+      showStatus("构建验证无法完成", errorMessage(error), true);
+    }
   } finally {
     setBusy(false);
   }
@@ -890,14 +938,16 @@ async function convertProject(): Promise<void> {
     try {
       validation = await runBuildValidation(report.outputPath, false);
     } catch (error) {
-      statusView.className = "status error report";
+      // 工程已经生成好了，只是没验证成。取消属于用户的主动选择，不该报成红色失败。
+      const cancelled = isCancellation(error);
+      statusView.className = `status ${cancelled ? "success" : "error"} report`;
       statusView.replaceChildren(
-        textBlock("strong", `转换完成，但无法启动 ${kindLabel(report.targetKind)} 构建验证`),
-        textBlock("span", errorMessage(error)),
+        textBlock("strong", cancelled ? `转换完成，已取消 ${kindLabel(report.targetKind)} 构建验证` : `转换完成，但无法启动 ${kindLabel(report.targetKind)} 构建验证`),
+        textBlock("span", cancelled ? `${report.device} · 共生成 ${report.generatedFiles.length} 个文件；目标工程未经构建验证` : errorMessage(error)),
         textBlock("code", report.outputPath),
       );
-      appendLog(`ERROR  转换完成，但无法启动 ${kindLabel(report.targetKind)} 构建验证 · ${errorMessage(error)}`);
-      markStep("output", "error");
+      appendLog(`${cancelled ? "CANCEL" : "ERROR "} 转换完成，${cancelled ? "已取消" : "无法启动"} ${kindLabel(report.targetKind)} 构建验证${cancelled ? "" : ` · ${errorMessage(error)}`}`);
+      markStep("output", cancelled ? "complete" : "error");
       await discardSourceValidation();
       return;
     }
@@ -921,7 +971,6 @@ async function convertProject(): Promise<void> {
 }
 
 function renderInspection(result: ProjectInspection): void {
-  ccsBuildMode.disabled = result.kind !== "ccs";
   inspectionView.className = "inspection";
   const details = document.createElement("div");
   details.className = "summary-grid";
@@ -967,10 +1016,12 @@ function renderBuildReport(container: HTMLElement, report: BuildValidationReport
 
 async function runBuildValidation(projectPath: string, ccsInPlace: boolean): Promise<BuildValidationReport> {
   const operationId = crypto.randomUUID();
-  activeBuildOperation = operationId;
+  logOperation = operationId;
+  runningBuild = operationId;
   appendLog("BUILD  启动真实工具链构建验证");
-  terminalLog.textContent += "\n";
-  liveLogView = terminalLog;
+  appendToLog("\n");
+  cancelBuildButton.hidden = false;
+  cancelBuildButton.disabled = false;
   try {
     return await invoke<BuildValidationReport>("validate_project_build", {
       projectPath,
@@ -981,9 +1032,25 @@ async function runBuildValidation(projectPath: string, ccsInPlace: boolean): Pro
       operationId,
     });
   } finally {
-    activeBuildOperation = "";
-    liveLogView = null;
+    runningBuild = "";
+    cancelBuildButton.hidden = true;
   }
+}
+
+/// 取消是「翻一个后端的标志位」，构建线程在下一次轮询时读到它，杀掉子进程后
+/// 让整条调用链带着 BUILD_CANCELLED 退出——所以这里不等待，也不做别的收尾，
+/// 正常的失败路径会把剩下的事做完。
+function cancelRunningBuild(): void {
+  if (!runningBuild) return;
+  cancelBuildButton.disabled = true;
+  appendLog("CANCEL 已请求取消，正在结束构建进程…");
+  void invoke("cancel_build", { operationId: runningBuild }).catch((error: unknown) => {
+    console.warn("取消构建失败", error);
+  });
+}
+
+function isCancellation(error: unknown): boolean {
+  return errorMessage(error) === BUILD_CANCELLED;
 }
 
 function metric(label: string, value: string): HTMLElement {
@@ -1020,22 +1087,26 @@ function markStep(name: "resource" | "project" | "output", state: "idle" | "read
 function setBusy(busy: boolean, title?: string, detail?: string): void {
   document.body.classList.toggle("is-busy", busy);
   terminalState.textContent = busy ? "运行中" : "就绪";
-  document.querySelectorAll<HTMLButtonElement>("button").forEach((button) => {
-    button.disabled = busy;
+  // 原先只禁按钮，输入框和下拉框在后台任务跑着的时候仍然可编辑——而改动它们会触发
+  // change 处理器，处理器里又是一对 setBusy(true)/setBusy(false)，于是后台任务还没结束，
+  // 界面已经自己解除忙碌、把所有按钮放开了。取消按钮是唯一的例外，见 cancelRunningBuild。
+  document.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLSelectElement>(
+    "button, input, select",
+  ).forEach((control) => {
+    if (control === cancelBuildButton) return;
+    control.disabled = busy;
   });
   if (title) {
     showCurrentStatus(title, detail ?? "");
   }
-  if (!busy) {
-    document.querySelectorAll<HTMLButtonElement>("button").forEach((button) => {
-      button.disabled = false;
-    });
-    updateActionState();
-  }
+  if (!busy) updateActionState();
 }
 
 function updateActionState(): void {
   detectEnvironmentButton.disabled = appMode === "convert" && !inspection;
+  // setBusy 收尾时会把所有控件一律放开，所以「只有 CCS 工程才能选验证方式」这类
+  // 常驻规则必须写在这里重新加回去，不能只在渲染工程信息时设一次。
+  ccsBuildMode.disabled = inspection?.kind !== "ccs";
   validateSourceButton.disabled = !sourceToolAvailable();
   validateSourceButton.title = inspection && !sourceToolAvailable()
     ? `未配置 ${kindLabel(inspection.kind)}，无法执行源工程构建验证`
@@ -1108,11 +1179,58 @@ function showCurrentStatus(title: string, detail = "", error = false): void {
   else showStatus(title, detail, error);
 }
 
+// 一次 CCS 全量构建能吐出好几 MB 日志。原先每来一个 chunk 就 `textContent +=` 一次：
+// 那是「把整段读出来、拼一遍、再整段写回去」，随日志变长退化成 O(n²)，
+// 到后半程界面会明显卡顿，而且没有上限，长构建能把内存吃到几百 MB。
+//
+// 现在改成三件事：追加文本节点（不重写已有内容）、按帧合并写入、按行数封顶。
+// 完整日志始终由后端在 report.log 里带回来，实时窗口裁掉早期内容不会丢信息。
+const MAX_LOG_LINES = 6000;
+const KEEP_LOG_LINES = 4000;
+
+let logBuffer = "";
+let logFlush = 0;
+let logLines = 1; // #terminal-log 初始那行 "READY  等待操作"
+let logEmpty = false;
+
+function appendToLog(chunk: string): void {
+  if (!chunk) return;
+  logBuffer += chunk;
+  // 构建高峰期一秒能来上百个 chunk，逐个写 DOM 会让渲染线程一直在重排。
+  if (logFlush) return;
+  logFlush = requestAnimationFrame(flushLog);
+}
+
+function flushLog(): void {
+  logFlush = 0;
+  if (!logBuffer) return;
+  const pending = logBuffer;
+  logBuffer = "";
+  terminalLog.append(pending);
+  logEmpty = false;
+  for (const character of pending) if (character === "\n") logLines += 1;
+  // 裁到比上限低一截而不是刚好到上限，否则之后每写一行都要重排一次整段文本。
+  if (logLines > MAX_LOG_LINES) {
+    const lines = (terminalLog.textContent ?? "").split("\n");
+    const dropped = Math.max(0, lines.length - KEEP_LOG_LINES);
+    terminalLog.textContent = `… 已省略较早的 ${dropped} 行，完整日志见构建报告 …\n${lines.slice(dropped).join("\n")}`;
+    logLines = lines.length - dropped + 1;
+  }
+  terminalLog.scrollTop = terminalLog.scrollHeight;
+}
+
+function clearLog(): void {
+  cancelAnimationFrame(logFlush);
+  logFlush = 0;
+  logBuffer = "";
+  logLines = 0;
+  logEmpty = true;
+  terminalLog.textContent = "";
+}
+
 function appendLog(message: string): void {
   const timestamp = new Date().toLocaleTimeString("zh-CN", { hour12: false });
-  const prefix = terminalLog.textContent?.trim() ? "\n" : "";
-  terminalLog.textContent += `${prefix}[${timestamp}] ${message}`;
-  terminalLog.scrollTop = terminalLog.scrollHeight;
+  appendToLog(`${logEmpty && !logBuffer ? "" : "\n"}[${timestamp}] ${message}`);
 }
 
 function setting(key: string, fallback = ""): string {
