@@ -1,7 +1,11 @@
 [package]
 name = "ti-toolbox-core"
-version = "1.0.0"
-edition = "2021"
+description = "TI MSPM0 CCS ↔ Keil 工程转换核心逻辑"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
