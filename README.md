@@ -34,10 +34,15 @@ TI工具箱是一款面向 MSPM0 开发者的 Windows 桌面工具，可在 CCS 
 
 前往 [GitHub Releases](https://github.com/zuoliangyu/ti-toolbox/releases) 下载最新版：
 
-- **安装版**：文件名包含 `setup`，支持应用内自动更新。
-- **便携版**：文件名包含 `portable`，解压后直接运行，升级时需重新下载。
+- **安装版**：文件名包含 `setup`，支持应用内自动更新，安装时会自动准备所需的 WebView2 Runtime。
+- **便携版**：文件名包含 `portable`，解压后直接运行。
 
 程序暂未进行代码签名。Windows 首次运行时如果出现 SmartScreen 提示，请先确认安装包来自本仓库。
+
+### 便携版的两点限制
+
+- **需要系统已装 WebView2 Runtime。** Windows 11 和打过近年更新的 Windows 10 一般自带；如果双击后没有任何窗口弹出，多半是缺这个，去[微软官方页面](https://developer.microsoft.com/microsoft-edge/webview2/)装一次 Evergreen Runtime 即可。安装版会在安装时自动引导安装这个运行时，但**引导程序仍需联网下载运行时本体**；完全离线的机器请先手动装好 WebView2 Runtime 再安装。
+- **不能应用内自动更新。** 自动更新下载的是安装包，装不到便携版所在的目录上。便携版检查到新版本时会提示并引导到发布页，需要手动下载新的压缩包替换。
 
 ## 快速开始
 
@@ -47,7 +52,7 @@ TI工具箱是一款面向 MSPM0 开发者的 Windows 桌面工具，可在 CCS 
 4. 选择一个不存在或内容为空的输出目录，然后开始转换。
 5. 如果已安装目标 IDE，工具会在转换完成后继续验证生成的工程。
 
-工具不会覆盖源工程，也不会把转换结果写入非空目录。只有主动选择“原工程直接构建”时，CCS 才会更新源工程的 `Debug`、`Release` 和 SysConfig 生成文件。
+转换本身不会改动源工程，也不会把结果写入非空目录。构建验证会写源工程的情况有两种，开始前都会弹窗确认：主动选择“原工程直接构建”时，CCS 会更新源工程的 `Debug`、`Release` 和 SysConfig 生成文件；Keil 验证则总是由 UV4 在源工程目录内直接构建，写入 `Objects`、`Listings` 并留下一个构建日志文件。
 
 ## 环境要求
 
@@ -78,7 +83,7 @@ CCS → Keil 时，如果工程使用了 SysConfig，请先在 CCS 中构建一�
 
 - CCS → Keil 转换前必须通过严格构建验证。工具默认复制工程到临时目录，先执行普通 Clean、Full Build，再在链接时保留未使用 section；因此普通编译可能没有 Error，严格验证仍可能发现未定义符号等问题。
 - CCS 构建验证支持 CCS 12 的 `eclipsec.exe` 和 CCS 20/21 的 `ccs-serverc.exe` 命令行入口，并兼容两代 CCS 的临时工作区布局。
-- Keil 验证会调用 `UV4.exe` 构建工程，并根据构建日志判断结果。
+- Keil 验证会调用 `UV4.exe` 在工程目录内直接构建，并结合 UV4 退出码和构建日志判断结果；没有临时副本这一档，开始前会弹窗确认。
 - Keil → CCS 未安装 Keil 时仍可在确认风险后转换；CCS → Keil 未安装 CCS 或严格验证失败时不能转换。
 
 ## 当前支持范围
@@ -104,6 +109,28 @@ RTOS、Bootloader、自定义安全启动、多 Target Keil 工程、复杂 CCS 
 ```
 
 脚本会在首次运行时自动安装 npm 依赖。
+
+### 跑测试
+
+```powershell
+npx tsc --noEmit
+
+cd src-tauri
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+```
+
+另有几个端到端转换测试需要真实的 MSPM0 SDK 和样例工程，标了 `#[ignore]`，默认不跑。本地怎么跑见 [CONTRIBUTING.md](CONTRIBUTING.md) 的「端到端测试」一节。
+
+## 参与开发
+
+- 工程结构、一次转换的完整流程、改代码时必须守住的两条不变量：[docs/architecture.md](docs/architecture.md)
+- 环境准备、提交前的检查、端到端测试怎么跑：[CONTRIBUTING.md](CONTRIBUTING.md)
+
+## 许可
+
+[MIT](LICENSE)
 
 ## 作者与反馈
 

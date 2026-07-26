@@ -1,7 +1,16 @@
 [package]
 name = "ti-toolbox-core"
-version = "1.0.0"
-edition = "2021"
+description = "TI MSPM0 CCS ↔ Keil 工程转换核心逻辑"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# 仅用于把 reg.exe 的输出按系统代码页解码，见 lib.rs 的 decode_console_bytes。
+# tauri 已经依赖同一版本，这里不会引入额外的编译开销。
+windows-sys = { version = "0.61", features = ["Win32_Globalization"] }
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

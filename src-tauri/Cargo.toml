@@ -1,12 +1,23 @@
 [workspace]
 members = ["converter-core"]
 
-[package]
-name = "ti-toolbox"
+# 版本号只在这里写一次，converter-core 通过 version.workspace = true 继承。
+# 唯一的另一处是 tauri.conf.json，CI 会校验两者一致（见 .github/workflows/ci.yml）。
+[workspace.package]
 version = "1.0.2"
-description = "TI MSPM0 工程转换与 Keil 环境配置工具箱"
 authors = ["TI Toolbox contributors"]
 edition = "2021"
+license = "MIT"
+repository = "https://github.com/zuoliangyu/ti-toolbox"
+
+[package]
+name = "ti-toolbox"
+description = "TI MSPM0 工程转换与 Keil 环境配置工具箱"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [lib]
 name = "ti_toolbox_lib"
@@ -22,3 +33,16 @@ tauri-plugin-dialog = "2"
 tauri-plugin-process = "2"
 tauri-plugin-updater = "2"
 serde_json = "1"
+
+# 用默认 release profile 时 exe 是 14.2 MB。安装包、便携版 zip 和自动更新包都基于
+# 它，国内用户每次应用内更新都要拉这么大，所以值得用构建时间换体积。
+# 本机实测：14,242,816 -> 12,542,976 字节（-1.62 MB，-11.9%），全量构建约 5 分钟；
+# CI 的 timeout-minutes 是 45，余量够。
+#
+# 不加 strip：MSVC 把调试信息放在独立的 .pdb 里、release 默认 debug = 0，
+# exe 内本就没什么可 strip 的，加了也白加。
+# 不加 panic = "abort"：Tauri 的命令层依赖 unwind 把 panic 转成前端能看到的错误，
+# abort 会让一次 panic 直接杀掉整个应用、连日志都留不下。
+[profile.release]
+lto = true
+codegen-units = 1

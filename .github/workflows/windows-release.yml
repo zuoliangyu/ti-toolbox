@@ -13,30 +13,118 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
+  # tag 上的运行是真正的发布，任何情况下都不能被后来的运行打断；branch 上的运行
+  # 只是为了暖 Rust 缓存，连续推几个 commit 时排队跑好几趟 20 分钟的构建纯属浪费。
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
-  windows:
-    name: Build Windows artifacts
+  # ci.yml 只在 push 到 main 和 pull_request 上触发，而这个 workflow 直接挂在
+  # `tags: v*` 上，两者之间没有 needs——GitHub 也不会因为 ci.yml 没跑就拦住发布。
+  # 于是 tag 指向一个没进过 main 的 commit 时，fmt / clippy / 全部单测一个都不跑，
+  # 却会直接发正式 release 并通过 updater 推给所有用户。这个 job 就是那道闸。
+  #
+  # 它是 ci.yml 里 rust/frontend/versions 三个 job 的浓缩版：故意重跑一遍而不是
+  # 依赖 ci.yml 的历史结论，因为 tag 可以指向任意 commit。
+  gate:
+    name: Quality gate
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 20
           cache: npm
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          components: rustfmt, clippy
 
       - name: Restore Rust cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
           workspaces: src-tauri -> target
+          # rust-cache 的默认 key 里含 job 名，不显式指定的话 gate 和 windows
+          # 会各存一份互不复用的缓存，发布耗时白白翻倍。
+          shared-key: release-windows
+
+      - name: Install frontend dependencies
+        run: npm ci --prefer-offline --no-audit
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Test frontend
+        run: npm test
+
+      - name: Check formatting
+        working-directory: src-tauri
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        working-directory: src-tauri
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        working-directory: src-tauri
+        run: cargo test --workspace --locked
+
+      # tag 名和三处版本号必须一致。原先只有发布步骤里比对 tag 与 tauri.conf.json，
+      # package.json / Cargo.toml 漂了也照发，装出来的包版本对不上 release 页。
+      - name: Compare tag and declared versions
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "${{ github.ref_name }}" -replace '^v', ''
+          $tauri = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $npm = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $cargo = (Select-String -Path src-tauri/Cargo.toml -Pattern '^version\s*=\s*"(.+)"').Matches[0].Groups[1].Value
+          "tag=$tag tauri=$tauri package.json=$npm Cargo.toml=$cargo"
+          if ($tauri -ne $tag -or $npm -ne $tag -or $cargo -ne $tag) {
+            throw "版本号不一致：tag=$tag, tauri.conf.json=$tauri, package.json=$npm, Cargo.toml=$cargo"
+          }
+
+  windows:
+    name: Build Windows artifacts
+    needs: gate
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      # Actions 一律钉 commit SHA：这个 job 拿得到 contents: write 和签名私钥，
+      # 上游 tag 被移动就等于把这两样交出去。升级时连注释里的版本号一起改。
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # 默认会把带 contents: write 的 GITHUB_TOKEN 以 http.extraheader 写进
+          # .git/config，紧接着就跑 npm ci（执行依赖的 install 脚本）和 cargo build
+          # （执行整棵依赖树的 build.rs）——任一上游包被投毒就能拿到本仓库的写权限，
+          # 替换已发布的、未签名的 NSIS 和 zip。
+          # 下面用到令牌的地方都走环境变量：tauri-action 用 GITHUB_TOKEN，
+          # gh release 用 GH_TOKEN，没有一处依赖 git 凭据，所以关掉是安全的。
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: src-tauri -> target
+          # 与 gate job 共用一份缓存，见那边的说明。
+          shared-key: release-windows
 
       - name: Install frontend dependencies
         run: npm ci --prefer-offline --no-audit
@@ -46,6 +134,11 @@ jobs:
         shell: pwsh
         run: |
           $version = (Get-Content src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          # tag 和 tauri.conf.json 对不上时，装出来的包版本会和 release 名字不一致，
+          # 更新器还会因为 latest.json 的 version 不匹配而反复提示同一个版本。
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME does not match tauri.conf.json version $version (expected v$version)"
+          }
           "version=$version" >> $env:GITHUB_OUTPUT
 
       - name: Read release notes
@@ -65,9 +158,11 @@ jobs:
           $match.Groups['body'].Value.Trim() >> $env:GITHUB_OUTPUT
           $delimiter >> $env:GITHUB_OUTPUT
 
-      - name: Build installer and publish release
+      # 先发成草稿：更新器的 endpoint 指向 releases/latest/download/latest.json，
+      # 草稿的附件不会出现在那里，所以在下面的校验通过之前，用户不会被推到半成品版本。
+      - name: Build installer and publish draft release
         if: github.ref_type == 'tag'
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -76,16 +171,18 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: TI Toolbox ${{ github.ref_name }}
           releaseBody: ${{ steps.changelog.outputs.body }}
-          releaseDraft: false
+          releaseDraft: true
           prerelease: false
           includeUpdaterJson: true
           updaterJsonPreferNsis: true
           assetNamePattern: TI-Toolbox_[version]_[platform]_[arch][setup][ext]
-          args: --bundles nsis
+          # 第二个 `--` 之后的参数交给 cargo：Cargo.lock 若和 Cargo.toml 不同步就直接失败，
+          # 而不是在发布构建里悄悄改写锁文件。
+          args: --bundles nsis -- --locked
 
       - name: Build installer for manual run
         if: github.event_name == 'workflow_dispatch'
-        run: npm run tauri build -- --bundles nsis
+        run: npm run tauri build -- --bundles nsis -- --locked
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
@@ -93,7 +190,7 @@ jobs:
       # Tag workflows can restore caches created on the default branch.
       - name: Warm Rust release cache
         if: github.event_name == 'push' && github.ref_type == 'branch'
-        run: npm run tauri build -- --no-bundle
+        run: npm run tauri build -- --no-bundle -- --locked
 
       - name: Package portable app
         if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
@@ -106,7 +203,7 @@ jobs:
 
       - name: Upload workflow artifacts
         if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: TI-Toolbox-Windows-x64
           path: |
@@ -133,3 +230,12 @@ jobs:
           if ($latest.version -ne $expectedVersion -or -not $latest.notes.Trim() -or $windowsPlatforms.Count -eq 0) {
             throw 'latest.json is missing the expected version, release notes, or Windows installer'
           }
+
+      # 走到这里说明安装包、便携版和 latest.json 都齐了，才把草稿正式发出去。
+      # 上面任何一步失败，release 就停在草稿状态，用户侧什么都看不到。
+      - name: Publish release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release edit "$env:GITHUB_REF_NAME" --draft=false --latest

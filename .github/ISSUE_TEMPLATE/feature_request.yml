@@ -1,0 +1,42 @@
+name: 功能建议
+description: 希望支持新的工程类型、新的 IDE 版本，或者改进现有流程
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 你想解决什么问题
+      description: 先说场景，别直接说方案——知道你卡在哪儿，才好判断有没有更省事的解法。
+      placeholder: |
+        我们的工程是 FreeRTOS 的，转换后 …
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 你希望怎么做
+      description: 有具体想法的话写下来，没有也可以留空。
+    validations:
+      required: false
+
+  - type: textarea
+    id: scope
+    attributes:
+      label: 涉及的环境
+      description: 如果和特定的 SDK、IDE、芯片或工程类型有关，写清楚是哪些。
+      value: |
+        - 转换方向：
+        - MSPM0 SDK：
+        - 芯片型号：
+        - 工程类型（NoRTOS DriverLib / RTOS / Bootloader / 其他）：
+    validations:
+      required: false
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 现在你是怎么绕过去的
+      description: 手动改了哪些文件、用了什么替代办法。这往往就是实现该做成什么样的最好线索。
+    validations:
+      required: false

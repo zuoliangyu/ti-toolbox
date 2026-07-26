@@ -10,7 +10,11 @@
     "isolatedModules": true,
     "moduleDetection": "force",
     "noEmit": true,
-    "strict": true
+    "strict": true,
+    // 测试文件用 vitest 的全局类型（describe / it / expect 都是显式 import 的，
+    // 但 vitest 自身的类型定义要能被解析到）。
+    "types": ["vitest/globals"]
   },
-  "include": ["src"]
+  // vite.config.ts 原先不在类型检查范围内：改坏它 tsc 照样绿，要等构建才发现。
+  "include": ["src", "vite.config.ts"]
 }

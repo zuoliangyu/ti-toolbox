@@ -2,4 +2,9 @@
 /dist/
 /src-tauri/target/
 /src-tauri/converter-core/target/
+# tauri_build::build() 每次构建都会重新生成这些 schema（约 325 KB）。入库的话，
+# 改一次 capabilities 或跑一次 cargo update 就凭空多出几百 KB 无关 diff，
+# 别人克隆后第一次构建也会立刻把工作区弄脏。Tauri 官方模板本来就忽略它。
+# capabilities/default.json 里的 $schema 只供编辑器补全，本地构建过一次就存在。
+/src-tauri/gen/
 *.log

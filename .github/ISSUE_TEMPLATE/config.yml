@@ -1,0 +1,10 @@
+# blank_issues_enabled 保持 true：不确定算不算 bug、只是想问用法的人，
+# 有个不用填表的口子。仓库没开 Discussions，这里就是唯一的兜底入口。
+blank_issues_enabled: true
+contact_links:
+  - name: 使用教程与资源
+    url: https://my.feishu.cn/wiki/W2SXwSM0YiE7WykFMSlcrPqCnMg?from=from_copylink
+    about: 安装、路径配置、常见转换问题的图文说明，遇到问题可以先在这里找。
+  - name: 视频教程
+    url: https://www.bilibili.com/video/BV1uB376hEBL/
+    about: 完整流程演示。
