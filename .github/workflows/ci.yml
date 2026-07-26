@@ -54,7 +54,7 @@ jobs:
           done
 
   frontend:
-    name: Frontend typecheck
+    name: Frontend checks
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -70,8 +70,15 @@ jobs:
       - name: Install dependencies
         run: npm ci --prefer-offline --no-audit
 
-      - name: Type check
-        run: npx tsc --noEmit
+      # 用 npm run build 而不是只跑 tsc：tsc 不看 index.html 入口、也不做资源解析，
+      # 改坏 vite 配置或入口脚本路径时它照样绿，要等发布构建才发现。
+      - name: Build
+        run: npm run build
+
+      # 准入规则（「CCS → Keil 必须先过严格构建验证」等）抽在 src/rules.ts 里，
+      # 这些是业务规则不是 UI 建议，必须有测试守着。
+      - name: Test
+        run: npm test
 
   rust:
     name: Rust checks

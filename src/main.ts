@@ -7,6 +7,19 @@ import { getVersion } from "@tauri-apps/api/app";
 import { open, confirm as askUser, message as tellUser } from "@tauri-apps/plugin-dialog";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check } from "@tauri-apps/plugin-updater";
+// 准入规则抽在 rules.ts 里：本文件 import 时就会执行 app.innerHTML，Node 下必然抛错，
+// 规则留在这儿就一行都测不到。见 src/rules.test.ts。
+import {
+  BUILD_CANCELLED,
+  conversionCaption,
+  environmentReady as isEnvironmentReady,
+  errorMessage,
+  isCancellation,
+  keilSetupReady as isKeilSetupReady,
+  kindLabel,
+  missingRequirements,
+  sourceToolAvailable as isSourceToolAvailable,
+} from "./rules";
 import "./styles.css";
 
 type ProjectKind = "ccs" | "keil";
@@ -360,9 +373,32 @@ const workspace = element<HTMLElement>("app-workspace");
 const workspaceHeader = element<HTMLElement>("workspace-header");
 const workspaceResizer = element<HTMLElement>("workspace-resizer");
 
-/// 与 converter-core 的 `BUILD_CANCELLED` 必须逐字相同：靠它把「用户主动取消」
-/// 和真正的构建失败区分开，改这里就要同步改 converter-core/src/lib.rs。
-const BUILD_CANCELLED = "构建已被用户取消";
+// 下面几个是 rules.ts 里纯函数的薄封装：把模块级的可变状态读出来喂给它们。
+// 规则本身在 rules.ts 里（可测），这里只负责「当前状态是什么」。
+function environmentReady(found = environment): boolean {
+  return isEnvironmentReady(found);
+}
+
+function keilSetupReady(found = setupEnvironment): boolean {
+  return isKeilSetupReady(found);
+}
+
+function sourceToolAvailable(): boolean {
+  return isSourceToolAvailable(inspection, environment);
+}
+
+/// 把当前散落在各处的状态收成一个快照，交给 rules.ts 判断准入。
+function conversionState() {
+  return {
+    inspection,
+    environment,
+    projectPath: projectInput.value,
+    validatedPath: sourceValidatedPath,
+    validationFailed: sourceValidationFailed,
+    outputPath: outputInput.value,
+  };
+}
+
 /// 便携版更新时引导用户去的地址。必须在 open_external_link 的白名单里，见 src-tauri/src/lib.rs。
 const RELEASES_LATEST_URL = "https://github.com/zuoliangyu/ti-toolbox/releases/latest";
 
@@ -1138,6 +1174,9 @@ async function convertProject(): Promise<void> {
         packPath: packInput.value,
         sysconfigPath: sysconfigInput.value,
         outputPath: outputInput.value,
+        // 后端会独立复核这条规则（CCS → Keil 必须先过严格验证），不只靠上面那两处
+        // if。这里如实告诉它源工程验没验过。
+        sourceValidated: sourceValidatedPath === projectInput.value,
       },
     });
     const canValidateTarget = report.targetKind === "ccs" ? Boolean(environment?.ccsExecutable) : Boolean(environment?.keilExecutable);
@@ -1290,10 +1329,6 @@ function cancelRunningBuild(): void {
   });
 }
 
-function isCancellation(error: unknown): boolean {
-  return errorMessage(error) === BUILD_CANCELLED;
-}
-
 function metric(label: string, value: string): HTMLElement {
   const item = document.createElement("div");
   item.append(textBlock("span", label), textBlock("strong", value));
@@ -1314,10 +1349,6 @@ function element<T extends HTMLElement = HTMLElement>(id: string): T {
   const node = document.getElementById(id);
   if (!node) throw new Error(`缺少 #${id}`);
   return node as T;
-}
-
-function kindLabel(kind: ProjectKind): string {
-  return kind === "ccs" ? "CCS" : "Keil";
 }
 
 function markStep(
@@ -1363,34 +1394,9 @@ function updateActionState(): void {
   configureSysconfigButton.title = configureSysconfigButton.disabled
     ? "需要 SDK、Keil 与 SysConfig 路径"
     : "备份并更新 SDK 配置文件和 Keil Tools 菜单";
-  const missing = [
-    !inspection && "源工程",
-    inspection && !environment?.sdkPath && "MSPM0 SDK",
-    inspection?.kind === "ccs" && !environment?.packPath && "CMSIS Pack",
-    inspection?.kind === "ccs" && !environment?.ccsExecutable && "CCS（严格验证必需）",
-    inspection?.kind === "ccs" && environment?.ccsExecutable && sourceValidatedPath !== projectInput.value && !sourceValidationFailed && "CCS 严格构建验证",
-    sourceValidationFailed && (inspection?.kind === "ccs" ? "修复严格构建 Error" : "修复构建错误"),
-    !outputInput.value && "输出目录",
-  ].filter(Boolean);
-  convertButton.disabled = missing.length > 0;
-  convertCaption.textContent = missing.length
-    ? `还需设置：${missing.join("、")}`
-    : sourceValidatedPath === projectInput.value
-      ? "源工程验证通过，可以开始转换"
-      : "可以转换，建议先执行构建验证";
-}
-
-function keilSetupReady(found = setupEnvironment): boolean {
-  return Boolean(found?.sdkPath && found.keilPath && found.sysconfigPath);
-}
-
-function environmentReady(found = environment): boolean {
-  return Boolean(found?.sdkPath && (found.projectKind !== "ccs" || (found.packPath && found.ccsExecutable)));
-}
-
-function sourceToolAvailable(): boolean {
-  if (!inspection || !environment) return false;
-  return inspection.kind === "ccs" ? Boolean(environment.ccsExecutable) : Boolean(environment.keilExecutable);
+  const state = conversionState();
+  convertButton.disabled = missingRequirements(state).length > 0;
+  convertCaption.textContent = conversionCaption(state);
 }
 
 async function discardSourceValidation(): Promise<void> {
@@ -1512,6 +1518,3 @@ function saveSetting(key: string, value: string): void {
   localStorage.setItem(`ti-toolbox.${key}`, value);
 }
 
-function errorMessage(error: unknown): string {
-  return typeof error === "string" ? error : error instanceof Error ? error.message : JSON.stringify(error);
-}

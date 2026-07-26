@@ -63,6 +63,17 @@ pub struct ConversionRequest {
     pub pack_path: String,
     pub sysconfig_path: String,
     pub output_path: String,
+    /// 源工程是否已经通过真实工具链的构建验证。
+    ///
+    /// 「CCS → Keil 必须先过严格构建验证」是业务规则不是 UI 建议：普通编译不会报告
+    /// 未使用 section 里的 Error，而那些符号转到 Keil 之后仍会参与链接。原先这条
+    /// 只有前端两处 if 把关，后端完全不复核——前端改一行、或者有人直接调 IPC，
+    /// 就能绕过去拿到一个注定链接失败的工程。
+    ///
+    /// 默认 false：老的调用方（以及漏传这个字段的请求）会被挡下而不是放行，
+    /// 失败方向要安全。
+    #[serde(default)]
+    pub source_validated: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2104,6 +2115,17 @@ pub fn convert_project(request: &ConversionRequest) -> Result<ConversionReport, 
     let pack_path = Path::new(&request.pack_path);
     let output_path = Path::new(&request.output_path);
     let inspection = inspect_project(project_path)?;
+    // 业务规则复核，不只靠前端那两处 if：CCS 的普通编译不会报告未使用 section 里的
+    // Error，而那些符号转到 Keil 之后仍会参与链接——没过严格验证就转，交付的是一个
+    // 注定链接失败的工程，而用户会以为是转换工具的问题。
+    // Keil → CCS 方向不强制：那边的构建验证是可选的，前端会弹窗让用户确认风险。
+    if inspection.kind == ProjectKind::Ccs && !request.source_validated {
+        return Err(
+            "CCS → Keil 转换前必须先通过 CCS 严格构建验证：普通编译不会报告未使用 section 中的 Error，\
+             而这些符号转换到 Keil 后仍会参与链接。请先执行「构建验证」，通过后再转换。"
+                .into(),
+        );
+    }
     let resources = if inspection.kind == ProjectKind::Ccs {
         let resources = validate_resources(sdk_path, pack_path)?;
         if !resources
@@ -4619,6 +4641,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
             pack_path: String::new(),
             sysconfig_path: String::new(),
             output_path: output.to_string_lossy().into_owned(),
+            source_validated: true,
         })
         .unwrap();
         let spec = report
@@ -5252,6 +5275,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
             pack_path: String::new(),
             sysconfig_path: String::new(),
             output_path: output.to_string_lossy().into_owned(),
+            source_validated: true,
         })
         .unwrap();
 
@@ -5323,6 +5347,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
             pack_path: String::new(),
             sysconfig_path: String::new(),
             output_path: output.to_string_lossy().into_owned(),
+            source_validated: true,
         })
         .unwrap();
 
@@ -5378,6 +5403,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
             pack_path: String::new(),
             sysconfig_path: String::new(),
             output_path: output.to_string_lossy().into_owned(),
+            source_validated: true,
         })
         .unwrap();
 
@@ -5416,6 +5442,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
             pack_path: String::new(),
             sysconfig_path: String::new(),
             output_path: output.to_string_lossy().into_owned(),
+            source_validated: true,
         })
         .unwrap_err();
 
@@ -5423,6 +5450,51 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
         assert!(error.contains("解压层级"), "提示要能指导用户：{error}");
         // 失败后不能把半成品留在盘上。
         assert!(!output.exists(), "失败后输出目录不该存在");
+    }
+
+    /// 「CCS → Keil 必须先过严格构建验证」是业务规则不是 UI 建议：普通编译不会报告
+    /// 未使用 section 里的 Error，而那些符号转到 Keil 之后仍会参与链接。原先这条
+    /// 只有前端两处 if 把关，后端完全不复核——前端改一行、或者直接调 IPC，就能拿到
+    /// 一个注定链接失败的工程，而用户会以为是转换工具的问题。
+    #[test]
+    fn refuses_to_convert_an_unvalidated_ccs_project() {
+        let root = TempDir::new("e2e-unvalidated");
+        let sdk = synthetic_sdk(&root, "MSPM0G3507");
+        // 造一个最小 CCS 工程。
+        let project = root.join("ccs");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(
+            project.join(".project"),
+            "<projectDescription><name>demo</name></projectDescription>",
+        )
+        .unwrap();
+        fs::write(
+            project.join(".cproject"),
+            r#"<cproject><listOptionValue value="DEVICE_CONFIGURATION_ID=Cortex M.MSPM0G3507"/></cproject>"#,
+        )
+        .unwrap();
+        fs::write(project.join("main.c"), "int main(void){return 0;}").unwrap();
+
+        let request = |validated: bool| ConversionRequest {
+            project_path: project.to_string_lossy().into_owned(),
+            sdk_path: sdk.to_string_lossy().into_owned(),
+            pack_path: String::new(),
+            sysconfig_path: String::new(),
+            output_path: root.join("output").to_string_lossy().into_owned(),
+            source_validated: validated,
+        };
+
+        // 没过验证：必须在做任何事情之前就被挡下。
+        let error = convert_project(&request(false)).unwrap_err();
+        assert!(error.contains("严格构建验证"), "{error}");
+        assert!(!root.join("output").exists(), "被拒绝时不该留下输出目录");
+
+        // 过了验证：这条规则不再拦它（后面因为缺 pack 而失败，是另一回事）。
+        let error = convert_project(&request(true)).unwrap_err();
+        assert!(
+            !error.contains("严格构建验证"),
+            "验证过的工程不该再被这条规则拦：{error}"
+        );
     }
 
     /// 「不覆盖用户已有内容」是这个工具对外承诺过的安全属性，必须有测试钉住。
@@ -5441,6 +5513,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
             pack_path: String::new(),
             sysconfig_path: String::new(),
             output_path: output.to_string_lossy().into_owned(),
+            source_validated: true,
         })
         .unwrap_err();
 
@@ -5470,6 +5543,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
             pack_path: fixture("TI_TOOLBOX_TEST_PACK"),
             sysconfig_path: String::new(),
             output_path: output.to_string_lossy().into_owned(),
+            source_validated: true,
         })
         .unwrap();
 
@@ -5543,6 +5617,7 @@ void SYSCFG_DL_init(void);"#,
             pack_path: fixture("TI_TOOLBOX_TEST_PACK"),
             sysconfig_path: sysconfig.to_string_lossy().into_owned(),
             output_path: output.to_string_lossy().into_owned(),
+            source_validated: true,
         })
         .unwrap();
 
@@ -5596,6 +5671,7 @@ void SYSCFG_DL_init(void);"#,
             pack_path: String::new(),
             sysconfig_path: String::new(),
             output_path: output.to_string_lossy().into_owned(),
+            source_validated: true,
         })
         .unwrap();
 

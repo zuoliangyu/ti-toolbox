@@ -29,8 +29,9 @@
 CI 会跑下面这几条，本地先过一遍能省一轮往返：
 
 ```powershell
-# 前端类型检查
-npx tsc --noEmit
+# 前端：构建（含类型检查）与单元测试
+npm run build
+npm test
 
 # Rust：格式、lint、测试
 cd src-tauri
@@ -38,6 +39,14 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
+
+前端跑的是 `npm run build` 而不是只跑 `npx tsc --noEmit`：tsc 不看 `index.html` 入口、
+也不做资源解析，改坏 vite 配置或入口脚本路径时它照样绿。
+
+前端测试覆盖的是 `src/rules.ts` 里的准入规则——「CCS → Keil 必须先过严格构建验证」
+这类是业务规则不是 UI 建议，后端 `convert_project` 也会独立复核一遍。规则单独抽一个
+文件是因为 `main.ts` 在 import 时就会执行 `app.innerHTML = ...`，在 Node 里 import
+必然抛错，规则留在那个文件里就一行都测不到。
 
 `clippy` 那条是 `-D warnings`，警告等同报错。工具链跟着 stable 走，新版 rustc 引入新 lint 时这一步可能突然变红——那是提示去修（或就地 `#[allow]` 并写清楚原因），不是放宽门禁。
 
