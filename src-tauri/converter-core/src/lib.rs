@@ -80,17 +80,6 @@ pub struct BuildValidationReport {
     pub cleanup_path: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ValidatedResources {
-    pub sdk_version: String,
-    pub pack_name: String,
-    pub pack_version: String,
-    pub devices: Vec<String>,
-    pub ccs_executable: String,
-    pub keil_executable: String,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvironmentRequest {
@@ -179,34 +168,19 @@ struct CommandResult {
     log: String,
 }
 
-pub fn validate_toolchains(ccs_path: &Path, keil_path: &Path) -> Result<(), String> {
-    locate_toolchains(ccs_path, keil_path, 2)?;
-    Ok(())
-}
+/// 搜索层级直接决定要遍历多少目录：4 级足够覆盖常见安装布局，再深下去在
+/// `C:\Program Files` 这类目录上会退化成全盘扫描。所有接受该参数的入口都走这里，
+/// 免得某个入口漏掉校验、把一个越界的值直接喂给目录遍历。
+const MAX_SEARCH_DEPTH: u8 = 4;
 
-pub fn validate_development_resources(
-    sdk_path: &Path,
-    pack_path: &Path,
-    ccs_path: &Path,
-    keil_path: &Path,
-    search_depth: u8,
-) -> Result<ValidatedResources, String> {
-    let resources = validate_resources(sdk_path, pack_path)?;
-    let (ccs, keil) = locate_toolchains(ccs_path, keil_path, search_depth)?;
-    Ok(ValidatedResources {
-        sdk_version: resources.sdk_version,
-        pack_name: resources.pack_name,
-        pack_version: resources.pack_version,
-        devices: resources.devices,
-        ccs_executable: ccs.to_string_lossy().into_owned(),
-        keil_executable: keil.to_string_lossy().into_owned(),
-    })
+fn check_search_depth(depth: u8) -> Result<(), String> {
+    (depth <= MAX_SEARCH_DEPTH)
+        .then_some(())
+        .ok_or_else(|| format!("工具目录搜索层级只能是 0–{MAX_SEARCH_DEPTH}"))
 }
 
 pub fn discover_environment(request: &EnvironmentRequest) -> Result<EnvironmentDiscovery, String> {
-    if request.search_depth > 4 {
-        return Err("工具目录搜索层级只能是 0–4".into());
-    }
+    check_search_depth(request.search_depth)?;
     let inspection = inspect_project(Path::new(&request.project_path))?;
     let mut warnings = Vec::new();
 
@@ -289,13 +263,14 @@ pub fn discover_environment(request: &EnvironmentRequest) -> Result<EnvironmentD
 pub fn discover_keil_environment(
     request: &KeilEnvironmentRequest,
 ) -> Result<KeilEnvironmentDiscovery, String> {
-    if request.search_depth > 4 {
-        return Err("工具目录搜索层级只能是 0–4".into());
-    }
+    check_search_depth(request.search_depth)?;
     let sdk = discover_sdk(&request.sdk_path);
     let sdk_version = sdk.as_ref().and_then(|path| validate_sdk(path).ok());
     let keil = discover_keil(&request.keil_path, request.search_depth);
-    let sysconfig = discover_sysconfig(&request.sysconfig_path, None);
+    // Keil 环境这条路径上没有 CCS 输入框，但 SysConfig 最常见的位置恰恰是 CCS 安装目录
+    // 里那一份。这里顺手按默认位置找一次 CCS，找不到也不影响后面的 C:\ti 兜底。
+    let ccs = discover_ccs("", request.search_depth);
+    let sysconfig = discover_sysconfig(&request.sysconfig_path, ccs.as_deref());
     let mut warnings = Vec::new();
     if sdk.is_none() {
         warnings.push("未找到 MSPM0 SDK；一键配置前需要手动选择".into());
@@ -600,9 +575,7 @@ fn sysconfig_gui_executable(root: &Path) -> PathBuf {
 pub fn configure_keil_sysconfig(
     request: &KeilSysConfigRequest,
 ) -> Result<KeilSysConfigResult, String> {
-    if request.search_depth > 4 {
-        return Err("工具目录搜索层级只能是 0–4".into());
-    }
+    check_search_depth(request.search_depth)?;
     let sdk = Path::new(&request.sdk_path);
     let sdk_version = validate_sdk(sdk)?;
     locate_uv4(Path::new(&request.keil_path), request.search_depth)?;
@@ -852,15 +825,6 @@ fn add_registry_value(key: &str, name: &str, kind: &str, value: &str) -> Result<
         .ok_or_else(|| format!("写入 Keil Tools 配置项 {name} 失败"))
 }
 
-pub fn validate_project_build(
-    project_path: &Path,
-    ccs_path: &Path,
-    keil_path: &Path,
-    ccs_in_place: bool,
-) -> Result<BuildValidationReport, String> {
-    validate_project_build_with_progress(project_path, ccs_path, keil_path, ccs_in_place, 2, |_| {})
-}
-
 pub fn validate_project_build_with_progress<F>(
     project_path: &Path,
     ccs_path: &Path,
@@ -872,9 +836,7 @@ pub fn validate_project_build_with_progress<F>(
 where
     F: FnMut(&str),
 {
-    if search_depth > 4 {
-        return Err("工具目录搜索层级只能是 0–4".into());
-    }
+    check_search_depth(search_depth)?;
     match detect_project(project_path)? {
         ProjectKind::Ccs => validate_ccs_build(
             ccs_path,
@@ -1205,20 +1167,6 @@ fn validate_keil_build(
 
 fn keil_log_succeeded(log: &str) -> bool {
     log.lines().any(|line| line.contains(" - 0 Error(s),"))
-}
-
-fn locate_toolchains(
-    ccs_path: &Path,
-    keil_path: &Path,
-    search_depth: u8,
-) -> Result<(PathBuf, PathBuf), String> {
-    if search_depth > 4 {
-        return Err("工具目录搜索层级只能是 0–4".into());
-    }
-    Ok((
-        locate_ccs_server(ccs_path, search_depth)?,
-        locate_uv4(keil_path, search_depth)?,
-    ))
 }
 
 fn locate_ccs_server(selected: &Path, search_depth: u8) -> Result<PathBuf, String> {
@@ -3493,7 +3441,19 @@ Build Time Elapsed: 00:00:01"#
         fs::write(ccs12.join("ccs/eclipse/eclipsec.exe"), "fixture").unwrap();
         fs::write(keil.join("UV4/UV4.exe"), "fixture").unwrap();
 
-        validate_toolchains(&theia, &keil).unwrap();
+        // 新版 CCS 装完之后用户在界面上选中的通常是 `ccs/theia`，而 server 在同级的
+        // `ccs/eclipse` 里——这条 `../eclipse/...` 的特例路径必须在 0 级搜索下就命中。
+        // 返回值里会原样留着 `..`（不做 canonicalize：Windows 上那会带出 `\\?\` 前缀，
+        // 反而更难读），所以这里比较解析后的真实路径。
+        assert_eq!(
+            locate_ccs_server(&theia, 0)
+                .unwrap()
+                .canonicalize()
+                .unwrap(),
+            ccs.join("eclipse/ccs-serverc.exe").canonicalize().unwrap()
+        );
+        assert_eq!(locate_uv4(&keil, 1).unwrap(), keil.join("UV4/UV4.exe"));
+
         let legacy = locate_ccs_server(&ccs12, 2).unwrap();
         assert_eq!(legacy, ccs12.join("ccs/eclipse/eclipsec.exe"));
         assert_eq!(
@@ -3517,8 +3477,18 @@ Build Time Elapsed: 00:00:01"#
         assert!(locate_uv4(&root, 0).is_err());
         assert!(locate_uv4(&root, 2).is_err());
         assert_eq!(locate_uv4(&root, 3).unwrap(), nested.join("UV4.exe"));
-        assert!(locate_toolchains(&root, &root, 5).is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 层级上限是 `C:\Program Files` 这类目录上不退化成全盘扫描的唯一保障，
+    /// 而它由前端传入，所以每个入口都要挡一道。这里只钉住守卫本身的边界。
+    #[test]
+    fn rejects_out_of_range_search_depths() {
+        for depth in 0..=MAX_SEARCH_DEPTH {
+            assert!(check_search_depth(depth).is_ok(), "{depth} 应当被接受");
+        }
+        assert!(check_search_depth(MAX_SEARCH_DEPTH + 1).is_err());
+        assert!(check_search_depth(u8::MAX).is_err());
     }
 
     #[test]
