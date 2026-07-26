@@ -1,7 +1,10 @@
-use serde::{Deserialize, Serialize};
+mod platform;
+mod types;
+mod walk;
+mod xml;
+
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
-    ffi::OsStr,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{BufRead, BufReader, ErrorKind, Read},
     path::{Component, Path, PathBuf},
@@ -12,183 +15,16 @@ use std::{
 };
 use xmltree::{Element, XMLNode};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ProjectKind {
-    Ccs,
-    Keil,
-}
+// glob 导入而不是逐个列出：测试模块用的是 `use super::*`，只有把这些名字带进
+// crate 根的作用域，那 2000 行测试才不用逐条改 import。
+use platform::*;
+pub use platform::{console_command, system32};
+use walk::*;
+use xml::*;
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ResourceInfo {
-    pub sdk_version: String,
-    pub pack_name: String,
-    pub pack_version: String,
-    pub devices: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectFile {
-    pub path: String,
-    pub group: String,
-    pub file_type: String,
-    /// 在源工程里被显式排除出构建（Keil 的 `<IncludeInBuild>0`、CCS 的 `excluding`）。
-    ///
-    /// 互斥实现（lcd_st7789.c / lcd_ili9341.c 这种）靠它区分，两边一起进构建会重复定义。
-    /// 文件仍然复制过去，只是在目标工程里同样标成不参与构建。
-    #[serde(default)]
-    pub excluded: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectInspection {
-    pub kind: ProjectKind,
-    pub target_kind: ProjectKind,
-    pub name: String,
-    pub device: String,
-    pub files: Vec<ProjectFile>,
-    pub include_paths: Vec<String>,
-    pub defines: Vec<String>,
-    pub warnings: Vec<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConversionRequest {
-    pub project_path: String,
-    pub sdk_path: String,
-    pub pack_path: String,
-    pub sysconfig_path: String,
-    pub output_path: String,
-    /// 源工程是否已经通过真实工具链的构建验证。
-    ///
-    /// 「CCS → Keil 必须先过严格构建验证」是业务规则不是 UI 建议：普通编译不会报告
-    /// 未使用 section 里的 Error，而那些符号转到 Keil 之后仍会参与链接。原先这条
-    /// 只有前端两处 if 把关，后端完全不复核——前端改一行、或者有人直接调 IPC，
-    /// 就能绕过去拿到一个注定链接失败的工程。
-    ///
-    /// 默认 false：老的调用方（以及漏传这个字段的请求）会被挡下而不是放行，
-    /// 失败方向要安全。
-    #[serde(default)]
-    pub source_validated: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConversionReport {
-    pub source_kind: ProjectKind,
-    pub target_kind: ProjectKind,
-    pub device: String,
-    pub output_path: String,
-    pub generated_files: Vec<String>,
-    pub warnings: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BuildValidationReport {
-    pub success: bool,
-    pub summary: String,
-    pub log: String,
-    pub log_path: Option<String>,
-    pub validated_project_path: Option<String>,
-    pub cleanup_path: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EnvironmentRequest {
-    pub project_path: String,
-    pub sdk_path: String,
-    pub pack_path: String,
-    pub ccs_path: String,
-    pub keil_path: String,
-    pub sysconfig_path: String,
-    pub search_depth: u8,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EnvironmentDiscovery {
-    pub project_kind: ProjectKind,
-    pub device: String,
-    pub sdk_path: Option<String>,
-    pub sdk_version: Option<String>,
-    pub pack_path: Option<String>,
-    pub pack_name: Option<String>,
-    pub pack_version: Option<String>,
-    pub pack_installed: bool,
-    pub pack_download_url: Option<String>,
-    pub ccs_path: Option<String>,
-    pub ccs_executable: Option<String>,
-    pub keil_path: Option<String>,
-    pub keil_executable: Option<String>,
-    pub sysconfig_path: Option<String>,
-    pub sysconfig_executable: Option<String>,
-    /// 默认位置下发现的全部 CCS 安装，供界面做下拉切换。
-    ///
-    /// 自动检测本身是「先找到先用」、不按版本挑最新——CCS 12 建的工程通常还得用
-    /// CCS 12 打开，替用户猜「最新的就是对的」反而更容易错。既然扫的时候已经把
-    /// 它们都找出来了，就一并回传让用户自己选，比只丢一句警告有用。
-    pub ccs_installations: Vec<CcsInstallation>,
-    pub warnings: Vec<String>,
-}
-
-/// 一套被识别出来的 CCS 安装。
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CcsInstallation {
-    /// 安装根目录，选中后直接填进「CCS 安装目录」输入框。
-    pub path: String,
-    /// 目录名，例如 `ccs1281`、`ccs2100`，用作下拉项的显示文本。
-    pub name: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct KeilEnvironmentRequest {
-    pub sdk_path: String,
-    pub keil_path: String,
-    pub sysconfig_path: String,
-    pub search_depth: u8,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct KeilEnvironmentDiscovery {
-    pub sdk_path: Option<String>,
-    pub sdk_version: Option<String>,
-    pub keil_path: Option<String>,
-    pub keil_executable: Option<String>,
-    pub sysconfig_path: Option<String>,
-    pub sysconfig_executable: Option<String>,
-    pub warnings: Vec<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct KeilSysConfigRequest {
-    pub sdk_path: String,
-    pub keil_path: String,
-    pub sysconfig_path: String,
-    pub search_depth: u8,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct KeilSysConfigResult {
-    pub changed: bool,
-    pub slot: u8,
-    pub title: String,
-    pub executable: String,
-    pub working_directory: String,
-    pub arguments: String,
-    pub updated_files: Vec<String>,
-    pub backup_files: Vec<String>,
-}
+// 类型是这个 crate 的公开契约，原样 re-export 出去——调用方（src-tauri 和
+// tests/public_api.rs）仍然从 crate 根 use，不受内部拆分影响。
+pub use types::*;
 
 struct PackCandidate {
     path: PathBuf,
@@ -703,157 +539,6 @@ fn collect_sysconfig_paths(
     }
 }
 
-/// `reg.exe` 把结果按系统/控制台代码页写出（中文 Windows 上是 CP936），从来不是 UTF-8。
-/// 直接 `from_utf8_lossy` 会把所有非 ASCII 变成 U+FFFD，而注册表里存的恰恰是安装路径和
-/// 「TI工具箱 SysConfig」这样的标题——一旦变成问号，本工具就认不出自己上次写进 Keil
-/// Tools 菜单的槽位，用户每点一次一键配置就多占一格。
-///
-/// Tauri 应用是 GUI 子系统、根本没有控制台，`chcp 65001` 之类的办法用不上，
-/// 所以这里直接按代码页解码。
-#[cfg(windows)]
-fn decode_console_bytes(bytes: &[u8]) -> String {
-    use windows_sys::Win32::Globalization::MultiByteToWideChar;
-
-    // 重定向到管道时 Windows 控制台程序用的是 OEM 代码页；中文 Windows 上 OEM 与 ANSI
-    // 都是 936，差异只在西文系统上体现（437/850 对 1252），那里又基本只有 ASCII。
-    const CP_OEMCP: u32 = 1;
-
-    if bytes.is_empty() {
-        return String::new();
-    }
-    let length = bytes.len().min(i32::MAX as usize) as i32;
-    let needed = unsafe {
-        MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), length, std::ptr::null_mut(), 0)
-    };
-    if needed <= 0 {
-        return String::from_utf8_lossy(bytes).into_owned();
-    }
-    let mut wide = vec![0u16; needed as usize];
-    let written = unsafe {
-        MultiByteToWideChar(
-            CP_OEMCP,
-            0,
-            bytes.as_ptr(),
-            length,
-            wide.as_mut_ptr(),
-            needed,
-        )
-    };
-    if written <= 0 {
-        return String::from_utf8_lossy(bytes).into_owned();
-    }
-    wide.truncate(written as usize);
-    String::from_utf16_lossy(&wide)
-}
-
-#[cfg(not(windows))]
-fn decode_console_bytes(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
-}
-
-/// 建一个不会弹控制台窗口的 [`Command`]。
-///
-/// 发布版是 `windows_subsystem = "windows"`（没有控制台），拉起 reg.exe / gmake.exe /
-/// UV4.exe 这类 CUI 程序时，即使 stdout 已经重定向到管道，Windows 仍会为它新分配一个
-/// 控制台窗口——用户点一次「一键配置」会连闪好几个黑框并抢走焦点。
-/// `CREATE_NO_WINDOW` 关掉这个行为。
-pub fn console_command(program: impl AsRef<OsStr>) -> Command {
-    let mut command = Command::new(program);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW
-        command.creation_flags(0x0800_0000);
-    }
-    command
-}
-
-/// 拼出 System32 下某个系统程序的绝对路径。
-///
-/// Rust 在 Windows 上对不含路径分隔符的程序名会先搜「当前 exe 所在目录」再搜 PATH，
-/// 不是硬绑 System32。便携版常被解压到「下载」目录直接运行，同目录里放一个 reg.exe
-/// 就能在用户点「自动检测」时被执行。取 `SystemRoot`，取不到再退回 `C:\Windows`。
-pub fn system32(executable: &str) -> PathBuf {
-    system32_under(
-        std::env::var_os("SystemRoot").map(PathBuf::from),
-        executable,
-    )
-}
-
-/// [`system32`] 的纯函数形态，方便测「SystemRoot 缺失」这条分支——直接在测试里
-/// 改进程级环境变量的话，`cargo test` 并行跑时会干扰同时调用 `system32()` 的其它测试。
-fn system32_under(system_root: Option<PathBuf>, executable: &str) -> PathBuf {
-    system_root
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-        .join("System32")
-        .join(executable)
-}
-
-/// System32 里的 `reg.exe`，不弹窗。所有注册表读写都必须走这里。
-fn reg_command() -> Command {
-    console_command(system32("reg.exe"))
-}
-
-/// 结束一个子进程**连同它派生的整棵进程树**。
-///
-/// `Child::kill` 在 Windows 上是 TerminateProcess，只结束目标进程本身。而这里拉起的
-/// 都是「壳」：eclipsec 会派生 armcl.exe，gmake 会派生一串编译器进程。只杀壳的话，
-/// 编译器还活着、还占着 `%TEMP%\ti-toolbox-ccs-validation-<id>` 里的文件，随后
-/// `ScopedDir::drop` 的 remove_dir_all 会静默失败，残留要等 24 小时后才被清掉。
-///
-/// 用 `taskkill /T /F` 按 PID 连带子进程一起结束；它不可用或失败时退回 `Child::kill`，
-/// 至少保证壳一定会死。两种路径之后都要 `wait` 一次回收句柄。
-fn kill_process_tree(child: &mut std::process::Child) {
-    #[cfg(windows)]
-    {
-        let killed = console_command(system32("taskkill.exe"))
-            .args(["/PID", &child.id().to_string(), "/T", "/F"])
-            .output()
-            .is_ok_and(|output| output.status.success());
-        if killed {
-            let _ = child.wait();
-            return;
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-fn query_registry_string(key: &str, value: &str) -> Option<String> {
-    let output = reg_command()
-        .args(["query", key, "/v", value])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    decode_console_bytes(&output.stdout)
-        .lines()
-        .find_map(|line| {
-            let line = line.trim();
-            let rest = line.strip_prefix(value)?.trim_start();
-            rest.strip_prefix("REG_SZ")
-                .map(|value| value.trim().to_string())
-        })
-}
-
-fn version_key(value: &str) -> Vec<u32> {
-    value
-        .split(|character: char| !character.is_ascii_digit())
-        .filter(|part| !part.is_empty())
-        .filter_map(|part| part.parse().ok())
-        .collect()
-}
-
-fn path_text(path: &Path) -> String {
-    path.to_string_lossy().into_owned()
-}
-
-/// 转换时用的命令行入口。CCS 20/21 自带的 SysConfig 只提供这一个。
-fn sysconfig_cli_executable(root: &Path) -> PathBuf {
-    root.join("sysconfig_cli.bat")
-}
-
 fn sysconfig_gui_executable(root: &Path) -> PathBuf {
     root.join("sysconfig_gui.bat")
 }
@@ -1033,19 +718,6 @@ fn keil_tool_registry_key() -> Option<String> {
         .map(|parent| format!(r"{parent}\ToolM"))
 }
 
-fn query_registry_key(key: &str) -> Result<String, String> {
-    let output = reg_command()
-        .args(["query", key])
-        .output()
-        .map_err(|error| format!("无法读取 Keil Tools 配置：{error}"))?;
-    // 键不存在时 reg.exe 以非零码退出，这里当成「没配过」而非错误，返回空串。
-    if output.status.success() {
-        Ok(decode_console_bytes(&output.stdout))
-    } else {
-        Ok(String::new())
-    }
-}
-
 fn choose_keil_tool_slot(registry: &str, command: &str) -> Option<(u8, bool)> {
     let mut occupied = BTreeSet::new();
     let mut own_slot = None;
@@ -1168,51 +840,6 @@ fn write_keil_tool_slot_with(
         });
     }
     Ok(())
-}
-
-fn add_registry_value(key: &str, name: &str, kind: &str, value: &str) -> Result<(), String> {
-    let output = reg_command()
-        .args(["add", key, "/v", name, "/t", kind, "/d", value, "/f"])
-        .output()
-        .map_err(|error| format!("无法写入 Keil Tools 配置：{error}"))?;
-    output
-        .status
-        .success()
-        .then_some(())
-        .ok_or_else(|| format!("写入 Keil Tools 配置项 {name} 失败"))
-}
-
-fn delete_registry_value(key: &str, name: &str) -> Result<(), String> {
-    let output = reg_command()
-        .args(["delete", key, "/v", name, "/f"])
-        .output()
-        .map_err(|error| format!("无法清理 Keil Tools 配置：{error}"))?;
-    if output.status.success() {
-        return Ok(());
-    }
-    // `reg delete` 删一个本来就不存在的值同样退出码 1（实测：值缺失、键缺失都是如此）。
-    // 回滚时大部分值本来就没写成功，把这种情况当失败的话，一次干净的回滚会被报成
-    // 「未能清理已写入的部分」，反过来吓用户去手动删一条并不存在的菜单项。
-    //
-    // 判据不能去匹配 reg.exe 的错误文案——它随系统语言变，猜错了就是静默的错误分支。
-    // 直接查值还在不在，语言无关。
-    if !registry_value_exists(key, name) {
-        return Ok(());
-    }
-    Err(format!(
-        "清理 Keil Tools 配置项 {name} 失败：{}",
-        decode_console_bytes(&output.stderr).trim()
-    ))
-}
-
-/// 查某个注册表值是否存在。查不动（reg.exe 起不来）时保守地当成「存在」，
-/// 让调用方按失败处理，而不是把一次真正的清理失败当成功糊弄过去。
-fn registry_value_exists(key: &str, name: &str) -> bool {
-    reg_command()
-        .args(["query", key, "/v", name])
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(true)
 }
 
 /// 用户点了取消之后传给前端的错误文案。前端靠它把「取消」和真正的失败区分开，
@@ -1846,73 +1473,6 @@ fn locate_tool(
     })
 }
 
-/// 这个目录项该不该往下递归。
-///
-/// **不要**直接用 `entry.file_type().is_dir()`：Windows 上 junction 和目录 symlink 的
-/// file_type 既不是 file 也不是 dir，那样判会把「装在链接后面的那半棵树」整个漏掉。
-/// 本机实测：一个指向真实目录的 junction，`file_type().is_dir()` 是 false、
-/// `path.is_dir()` 是 true、`is_symlink()` 是 true。
-///
-/// 嵌入式工程里用 junction 把共享驱动源码挂进工程树是常见做法，漏掉它们会让转换
-/// 悄悄少一批 .c，转出的工程链接报未定义符号，而转换本身报「成功」。
-///
-/// 链接才额外 stat 一次目标，普通目录仍然只用枚举时就拿到的 file_type，不多付 syscall。
-fn should_descend(entry: &fs::DirEntry, file_type: &fs::FileType) -> bool {
-    file_type.is_dir() || (file_type.is_symlink() && entry.path().is_dir())
-}
-
-fn find_tool_bounded(
-    root: &Path,
-    file_names: &[&str],
-    depth: u8,
-) -> Result<Option<PathBuf>, String> {
-    let mut visited = HashSet::new();
-    let mut directories = vec![root.to_path_buf()];
-    for level in 0..=depth {
-        directories.sort();
-        let mut next = Vec::new();
-        for directory in directories {
-            // 跟随链接就必须防打转：两个互指的 junction 会让下面这轮无限展开。
-            // 按 canonicalize 后的真实路径去重，顺带避免同一个目录被多条链接重复遍历。
-            // canonicalize 失败就退回原路径，至少还能挡住字面重复。
-            let identity = directory
-                .canonicalize()
-                .unwrap_or_else(|_| directory.clone());
-            if !visited.insert(identity) {
-                continue;
-            }
-            let entries = match fs::read_dir(&directory) {
-                Ok(entries) => entries,
-                Err(error) if directory == root => {
-                    return Err(format!("无法搜索工具目录 {}：{error}", directory.display()));
-                }
-                Err(_) => continue,
-            };
-            let mut entries = entries.filter_map(Result::ok).collect::<Vec<_>>();
-            entries.sort_by_key(|entry| entry.file_name());
-            for entry in entries {
-                let Ok(file_type) = entry.file_type() else {
-                    continue;
-                };
-                if file_type.is_file()
-                    && entry.file_name().to_str().is_some_and(|value| {
-                        file_names
-                            .iter()
-                            .any(|name| value.eq_ignore_ascii_case(name))
-                    })
-                {
-                    return Ok(Some(entry.path()));
-                }
-                if level < depth && should_descend(&entry, &file_type) {
-                    next.push(entry.path());
-                }
-            }
-        }
-        directories = next;
-    }
-    Ok(None)
-}
-
 /// 在刚构建完的工程里找出 CCS 生成的构建目录（有 makefile + ccsObjs.opt 的那一层）。
 ///
 /// 这里刻意不把 IO 错误往上抛：工程树里出现一个读不动的子目录（权限、正被杀毒软件占用、
@@ -2507,31 +2067,6 @@ fn find_generated_sysconfig_file(root: &Path, name: &str) -> Result<Option<PathB
     find_named_file(root, name, 4)
 }
 
-fn find_named_file(
-    root: &Path,
-    name: &str,
-    remaining_depth: usize,
-) -> Result<Option<PathBuf>, String> {
-    for entry in fs::read_dir(root).map_err(|error| error.to_string())? {
-        let entry = entry.map_err(|error| error.to_string())?;
-        let file_type = entry.file_type().map_err(|error| error.to_string())?;
-        if file_type.is_file()
-            && entry
-                .file_name()
-                .to_string_lossy()
-                .eq_ignore_ascii_case(name)
-        {
-            return Ok(Some(entry.path()));
-        }
-        if remaining_depth > 0 && should_descend(&entry, &file_type) {
-            if let Some(path) = find_named_file(&entry.path(), name, remaining_depth - 1)? {
-                return Ok(Some(path));
-            }
-        }
-    }
-    Ok(None)
-}
-
 /// 源文件路径的解析结果。
 ///
 /// 原先这个函数在两条候选都不存在时仍返回 `Ok(直接拼出来的路径)`，调用方再用
@@ -2958,35 +2493,6 @@ fn set_pack_id(xml: &mut Element, pack_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn set_element_text(element: &mut Element, name: &str, value: &str) -> Result<(), String> {
-    let target = find_element_mut(element, name).ok_or_else(|| format!("模板缺少 {name}"))?;
-    set_text(target, value);
-    Ok(())
-}
-
-fn set_text(element: &mut Element, value: &str) {
-    element
-        .children
-        .retain(|node| !matches!(node, XMLNode::Text(_)));
-    element.children.insert(0, XMLNode::Text(value.into()));
-}
-
-fn text_element(name: &str, value: &str) -> Element {
-    let mut element = Element::new(name);
-    set_text(&mut element, value);
-    element
-}
-
-fn find_element_mut<'a>(element: &'a mut Element, name: &str) -> Option<&'a mut Element> {
-    if element.name == name {
-        return Some(element);
-    }
-    element.children.iter_mut().find_map(|node| match node {
-        XMLNode::Element(child) => find_element_mut(child, name),
-        _ => None,
-    })
-}
-
 fn find_named_source(root: &Path, prefix: &str, extensions: &[&str]) -> Result<PathBuf, String> {
     for entry in fs::read_dir(root).map_err(|error| error.to_string())? {
         let entry = entry.map_err(|error| error.to_string())?;
@@ -3026,46 +2532,6 @@ fn normalized_project_name(name: &str, suffix: &str) -> String {
     } else {
         format!("{base}_{suffix}")
     }
-}
-
-fn write_xml(xml: &Element, path: &Path) -> Result<(), String> {
-    let mut buffer = Vec::new();
-    xml.write_with_config(
-        &mut buffer,
-        xmltree::EmitterConfig::new()
-            .perform_indent(true)
-            .write_document_declaration(true),
-    )
-    .map_err(|error| error.to_string())?;
-    fs::write(path, buffer).map_err(|error| error.to_string())
-}
-
-fn list_relative_files(root: &Path) -> Result<Vec<String>, String> {
-    let mut files = Vec::new();
-    fn visit(root: &Path, current: &Path, files: &mut Vec<String>) -> Result<(), String> {
-        for entry in fs::read_dir(current).map_err(|error| error.to_string())? {
-            let entry = entry.map_err(|error| error.to_string())?;
-            if entry
-                .file_type()
-                .map_err(|error| error.to_string())?
-                .is_dir()
-            {
-                visit(root, &entry.path(), files)?;
-            } else {
-                files.push(
-                    entry
-                        .path()
-                        .strip_prefix(root)
-                        .unwrap_or(&entry.path())
-                        .to_string_lossy()
-                        .replace('\\', "/"),
-                );
-            }
-        }
-        Ok(())
-    }
-    visit(root, root, &mut files)?;
-    Ok(files)
 }
 
 pub fn inspect_project(path: &Path) -> Result<ProjectInspection, String> {
@@ -3450,22 +2916,6 @@ fn collect_keil_groups(
     }
 }
 
-fn element_text(element: &Element, name: &str) -> Option<String> {
-    find_element(element, name)
-        .and_then(Element::get_text)
-        .map(|value| value.trim().to_string())
-}
-
-fn split_list(value: Option<&str>) -> Vec<String> {
-    value
-        .unwrap_or("")
-        .split([';', ','])
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
 fn inspect_projectspec(path: &Path) -> Result<ProjectInspection, String> {
     let projectspec = if path.is_file() {
         path.to_path_buf()
@@ -3807,61 +3257,6 @@ fn read_pdsc(pack_path: &Path) -> Result<String, String> {
     Err("Pack 中未找到 .pdsc".into())
 }
 
-fn find_first_file(root: &Path, extension: &str) -> Result<Option<PathBuf>, String> {
-    for entry in fs::read_dir(root).map_err(|error| error.to_string())? {
-        let entry = entry.map_err(|error| error.to_string())?;
-        let file_type = entry.file_type().map_err(|error| error.to_string())?;
-        if should_descend(&entry, &file_type) {
-            if let Some(path) = find_first_file(&entry.path(), extension)? {
-                return Ok(Some(path));
-            }
-        } else if entry
-            .path()
-            .extension()
-            .and_then(|value| value.to_str())
-            .is_some_and(|value| value.eq_ignore_ascii_case(extension))
-        {
-            return Ok(Some(entry.path()));
-        }
-    }
-    Ok(None)
-}
-
-fn child_text(element: &Element, name: &str) -> Option<String> {
-    element
-        .get_child(name)
-        .and_then(Element::get_text)
-        .map(|value| value.trim().to_string())
-}
-
-fn find_element<'a>(element: &'a Element, name: &str) -> Option<&'a Element> {
-    if element.name == name {
-        return Some(element);
-    }
-    element.children.iter().find_map(|node| match node {
-        XMLNode::Element(child) => find_element(child, name),
-        _ => None,
-    })
-}
-
-fn collect_attribute(
-    element: &Element,
-    element_name: &str,
-    attribute: &str,
-    values: &mut Vec<String>,
-) {
-    if element.name == element_name {
-        if let Some(value) = element.attributes.get(attribute) {
-            values.push(value.clone());
-        }
-    }
-    for child in &element.children {
-        if let XMLNode::Element(child) = child {
-            collect_attribute(child, element_name, attribute, values);
-        }
-    }
-}
-
 pub fn detect_project(path: &Path) -> Result<ProjectKind, String> {
     if path.is_file() {
         return match path.extension().and_then(|value| value.to_str()) {
@@ -3888,32 +3283,6 @@ pub fn detect_project(path: &Path) -> Result<ProjectKind, String> {
         (false, false) => {}
     }
     Err("未找到 CCS 的 .cproject/.projectspec 或 Keil 的 .uvprojx".into())
-}
-
-fn find_project_file(
-    root: &Path,
-    extension: &str,
-    remaining_depth: usize,
-) -> Result<Option<PathBuf>, String> {
-    for entry in fs::read_dir(root).map_err(|error| error.to_string())? {
-        let entry = entry.map_err(|error| error.to_string())?;
-        let file_type = entry.file_type().map_err(|error| error.to_string())?;
-        if file_type.is_file()
-            && entry
-                .path()
-                .extension()
-                .and_then(|value| value.to_str())
-                .is_some_and(|value| value.eq_ignore_ascii_case(extension))
-        {
-            return Ok(Some(entry.path()));
-        }
-        if remaining_depth > 0 && should_descend(&entry, &file_type) {
-            if let Some(path) = find_project_file(&entry.path(), extension, remaining_depth - 1)? {
-                return Ok(Some(path));
-            }
-        }
-    }
-    Ok(None)
 }
 
 #[cfg(test)]
