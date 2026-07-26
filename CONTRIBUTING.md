@@ -58,8 +58,21 @@ cargo test --workspace --locked
 | --- | --- |
 | `TI_TOOLBOX_TEST_SDK` | MSPM0 SDK 根目录，例如 `C:\ti\mspm0_sdk_2_10_00_04` |
 | `TI_TOOLBOX_TEST_PACK` | MSPM0 DFP pack 目录，例如 `D:\Keil_v5\ARM\Packs\TexasInstruments\MSPM0G1X0X_G3X0X_DFP\1.3.1` |
-| `TI_TOOLBOX_TEST_CCS_PROJECT` | 一个可用的 CCS 样例工程目录 |
-| `TI_TOOLBOX_TEST_KEIL_PROJECT` | 一个可用的 Keil 样例工程目录 |
+| `TI_TOOLBOX_TEST_CCS_PROJECT` | 一个可用的 CCS 样例工程目录（含 `.cproject`） |
+| `TI_TOOLBOX_TEST_KEIL_PROJECT` | 含 `.uvprojx` 的那一层目录，**不是**它的上级 |
+
+> `TI_TOOLBOX_TEST_KEIL_PROJECT` 这条容易踩坑：SDK 自带的样例长这样——
+>
+> ```
+> empty/
+> ├── empty.c          # 源文件在工程根
+> ├── ticlang/         # CCS 工程
+> └── keil/            # ← 要指到这一层
+>     └── empty_LP_MSPM0G3507_nortos_keil.uvprojx
+> ```
+>
+> 指到 `empty/` 会报「目录中同时存在 CCS 和 Keil 工程，请选择更具体的工程子目录」——
+> 因为 `ticlang/` 和 `keil/` 都在里面，工具无法判断你要转哪个。
 
 然后：
 
@@ -67,7 +80,7 @@ cargo test --workspace --locked
 $env:TI_TOOLBOX_TEST_SDK = "C:\ti\mspm0_sdk_2_10_00_04"
 $env:TI_TOOLBOX_TEST_PACK = "D:\Keil_v5\ARM\Packs\TexasInstruments\MSPM0G1X0X_G3X0X_DFP\1.3.1"
 $env:TI_TOOLBOX_TEST_CCS_PROJECT = "D:\projects\empty_MSPM0G3507_nortos_ticlang"
-$env:TI_TOOLBOX_TEST_KEIL_PROJECT = "D:\projects\empty_MSPM0G3507_keil"
+$env:TI_TOOLBOX_TEST_KEIL_PROJECT = "D:\projects\empty_LP_MSPM0G3507_nortos\keil"
 
 cd src-tauri
 cargo test --workspace --locked -- --ignored

@@ -3842,6 +3842,42 @@ mod tests {
         path
     }
 
+    /// 测试用的临时目录守卫：断言失败提前 panic 时也会把目录带走。
+    ///
+    /// 各条测试末尾的 `fs::remove_dir_all(root).unwrap()` 只在**全部断言都通过**时才
+    /// 执行——一旦中途 panic 就跳过了，于是 %TEMP% 里长期堆着一串 ti-toolbox-*。
+    /// 单个目录只有几十 KB，但攒起来碍眼，而且被跳过的恰恰是失败那次留下的现场，
+    /// 想看反而不知道是哪个。用 Drop 兜住，退出路径就只有一条了。
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            Self(temp_dir(name))
+        }
+    }
+
+    impl std::ops::Deref for TempDir {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    // 让它能直接传给 fs::read_dir / Path::join 这类接受 AsRef<Path> 的 API，
+    // 调用点就不用到处写 .path()。
+    impl AsRef<Path> for TempDir {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// 造一棵最小的合成 SDK，只包含 `convert_project` 真正会读的那几个文件。
     ///
     /// 真实 SDK 有 2 GB，不可能入库，于是 Keil→CCS 这条主链路——
@@ -4010,28 +4046,24 @@ mod tests {
 
     #[test]
     fn detects_ccs_and_keil_projects_from_a_directory() {
-        let ccs = temp_dir("ccs");
+        let ccs = TempDir::new("ccs");
         fs::write(ccs.join(".cproject"), "<cproject/>").unwrap();
         assert_eq!(detect_project(&ccs).unwrap(), ProjectKind::Ccs);
 
-        let keil = temp_dir("keil");
+        let keil = TempDir::new("keil");
         fs::create_dir_all(keil.join("keil")).unwrap();
         fs::write(keil.join("keil/demo.uvprojx"), "<Project/>").unwrap();
         assert_eq!(detect_project(&keil).unwrap(), ProjectKind::Keil);
 
-        fs::remove_dir_all(ccs).unwrap();
-        fs::remove_dir_all(keil).unwrap();
-
-        let mixed = temp_dir("mixed");
+        let mixed = TempDir::new("mixed");
         fs::write(mixed.join("demo.projectspec"), "<projectSpec/>").unwrap();
         fs::write(mixed.join("demo.uvprojx"), "<Project/>").unwrap();
         assert!(detect_project(&mixed).is_err());
-        fs::remove_dir_all(mixed).unwrap();
     }
 
     #[test]
     fn validates_user_selected_sdk_and_pack() {
-        let root = temp_dir("resources");
+        let root = TempDir::new("resources");
         let sdk = root.join("sdk");
         fs::create_dir_all(sdk.join(".metadata")).unwrap();
         fs::write(
@@ -4051,12 +4083,11 @@ mod tests {
         assert_eq!(info.sdk_version, "2.10.00.04");
         assert_eq!(info.pack_version, "1.3.1");
         assert_eq!(info.devices, ["MSPM0G3507"]);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn discovers_an_installed_pack_for_the_project_device() {
-        let root = temp_dir("discover-environment");
+        let root = TempDir::new("discover-environment");
         let project = root.join("project");
         let sdk = root.join("mspm0_sdk_2_10_00_04");
         let keil = root.join("Keil_v5");
@@ -4119,12 +4150,11 @@ mod tests {
         let catalog = discover_environment(&request).unwrap();
         assert!(!catalog.pack_installed);
         assert_eq!(catalog.pack_version.as_deref(), Some("9.9.9"));
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn discovers_keil_environment_without_a_project() {
-        let root = temp_dir("discover-keil-environment");
+        let root = TempDir::new("discover-keil-environment");
         let sdk = root.join("mspm0_sdk_2_10_00_04");
         let keil = root.join("Keil_v5");
         let sysconfig = root.join("sysconfig_1.26.2");
@@ -4158,7 +4188,6 @@ mod tests {
             .as_deref()
             .is_some_and(|path| path.ends_with("sysconfig_gui.bat")));
         assert!(found.warnings.is_empty());
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -4220,7 +4249,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
 
     #[test]
     fn configures_expanded_keil_template_at_compiler_and_before_make_nodes() {
-        let root = temp_dir("expanded-keil-template");
+        let root = TempDir::new("expanded-keil-template");
         let template = root.join("template/keil");
         let output = root.join("output");
         let sdk = root.join("MSPM0 SDK");
@@ -4302,12 +4331,11 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
         assert!(command.contains("sysconfig_cli.bat\" -o \"$Psrc\\generated\""));
         assert!(command.contains(".metadata\\product.json\" --compiler keil"));
         assert!(command.ends_with("\"$Psrc\\empty.syscfg\"\""));
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn inspects_a_ccs_project_for_conversion() {
-        let root = temp_dir("inspect-ccs");
+        let root = TempDir::new("inspect-ccs");
         fs::write(
             root.join(".project"),
             "<projectDescription><name>Blinky</name></projectDescription>",
@@ -4326,12 +4354,11 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
         assert_eq!(result.defines, ["APP_DEBUG", "__MSPM0G3507__"]);
         assert_eq!(result.files.len(), 1);
         assert_eq!(result.target_kind, ProjectKind::Keil);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn ignores_ccs_source_directories_excluded_from_build() {
-        let root = temp_dir("inspect-ccs-exclusions");
+        let root = TempDir::new("inspect-ccs-exclusions");
         fs::create_dir_all(root.join("Drivers/DISABLED")).unwrap();
         fs::create_dir_all(root.join("Drivers/ACTIVE")).unwrap();
         fs::write(
@@ -4370,12 +4397,11 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
             .files
             .iter()
             .any(|file| file.path.ends_with("disabled.h")));
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn warns_when_a_received_ccs_project_lacks_generated_sysconfig_files() {
-        let root = temp_dir("inspect-missing-sysconfig");
+        let root = TempDir::new("inspect-missing-sysconfig");
         fs::write(
             root.join(".project"),
             "<projectDescription><name>Blinky</name></projectDescription>",
@@ -4394,12 +4420,11 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
             .warnings
             .iter()
             .any(|warning| warning.contains("ti_msp_dl_config.c/h") && warning.contains("发送方")));
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn inspects_a_keil_project_for_conversion() {
-        let root = temp_dir("inspect-keil");
+        let root = TempDir::new("inspect-keil");
         fs::write(root.join("main.c"), "int main(void) { return 0; }").unwrap();
         fs::write(
             root.join("Blinky.uvprojx"),
@@ -4412,7 +4437,6 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
         assert_eq!(result.device, "MSPM0G3507");
         assert_eq!(result.files[0].group, "App");
         assert_eq!(result.target_kind, ProjectKind::Ccs);
-        fs::remove_dir_all(root).unwrap();
     }
 
     /// 回归：`.uvprojx` 的 <Groups> 几乎只列 .c/.s，头文件全靠 IncludePath 找。
@@ -4420,7 +4444,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
     /// "could not open source file"，而转换本身报「成功」。
     #[test]
     fn collects_keil_headers_that_the_project_groups_never_list() {
-        let root = temp_dir("inspect-keil-headers");
+        let root = TempDir::new("inspect-keil-headers");
         fs::create_dir_all(root.join("inc")).unwrap();
         fs::create_dir_all(root.join("Objects")).unwrap();
         fs::write(root.join("main.c"), "#include \"app.h\"").unwrap();
@@ -4455,7 +4479,6 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
             1,
             "Group 已列出的头文件不该重复收集：{headers:?}"
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     /// 回归：文件清单原先从根节点递归收集，会命中每一个 Target 下的 <Groups>。
@@ -4463,7 +4486,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
     /// 重复符号，而且全程没有任何提示——其余字段却只取第一个 Target，自相矛盾。
     #[test]
     fn converts_only_the_first_target_of_a_multi_target_keil_project() {
-        let root = temp_dir("keil-multi-target");
+        let root = TempDir::new("keil-multi-target");
         fs::write(root.join("app_main.c"), "int main(void){return 0;}").unwrap();
         fs::write(root.join("boot_main.c"), "int main(void){return 1;}").unwrap();
         fs::write(
@@ -4493,7 +4516,6 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
         let warnings = result.warnings.join("\n");
         assert!(warnings.contains("2 个 Target"), "{warnings}");
         assert!(warnings.contains("Bootloader"), "{warnings}");
-        fs::remove_dir_all(root).unwrap();
     }
 
     /// 回归：generate_ccs 原先无条件写 excludeFromBuild="false"，而 collect_keil_groups
@@ -4501,7 +4523,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
     /// 拉进构建，链接报重复定义。
     #[test]
     fn carries_keil_include_in_build_flags_over_to_ccs() {
-        let root = temp_dir("e2e-include-in-build");
+        let root = TempDir::new("e2e-include-in-build");
         let sdk = synthetic_sdk(&root, "MSPM0G3507");
         let project = root.join("keil_project");
         fs::create_dir_all(&project).unwrap();
@@ -4562,7 +4584,6 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
                 assert!(!excluded, "参与构建的文件被误标成排除：{line}");
             }
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     /// 回归：工程自带 ti_msp_dl_config.c/h 时，原先只就地打个补丁就 continue，
@@ -4571,7 +4592,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
     /// 编译的却还是老位置那份旧副本，而且没有任何报错。
     #[test]
     fn moves_existing_sysconfig_outputs_to_the_directory_sysconfig_regenerates_into() {
-        let root = temp_dir("sysconfig-relocate");
+        let root = TempDir::new("sysconfig-relocate");
         let output = root.join("output");
         fs::create_dir_all(output.join("src")).unwrap();
         fs::write(output.join("src/project.syscfg"), "// fixture").unwrap();
@@ -4640,8 +4661,6 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
         // 搬完仍要打上 ArmClang 兼容补丁。
         let header = fs::read_to_string(output.join("src/generated/ti_msp_dl_config.h")).unwrap();
         assert!(header.contains("__ARMCC_VERSION"), "{header}");
-
-        fs::remove_dir_all(root).unwrap();
     }
 
     /// 全仓唯一改用户机器持久状态的写路径，回滚语义必须钉死。
@@ -4841,7 +4860,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
     /// （多一个空格）就会让转换彻底失败，用户连「跳过继续」的出路都没有。
     #[test]
     fn patches_sysconfig_header_tolerating_whitespace_and_degrades_to_a_warning() {
-        let root = temp_dir("armclang-compat");
+        let root = TempDir::new("armclang-compat");
 
         // 带空格的写法也要能补上。
         let spaced = root.join("spaced.h");
@@ -4887,8 +4906,6 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
             None
         );
         assert_eq!(fs::read_to_string(&done).unwrap(), already);
-
-        fs::remove_dir_all(root).unwrap();
     }
 
     /// CCS 20/21 自带的 SysConfig 只有 `sysconfig_cli.bat`，GUI 已经并进 Theia、
@@ -4897,7 +4914,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
     /// 转出来的 Keil 工程也拿不到构建前自动重新生成配置那一步。
     #[test]
     fn accepts_a_cli_only_sysconfig_for_conversion_but_not_for_the_keil_tools_menu() {
-        let root = temp_dir("sysconfig-need");
+        let root = TempDir::new("sysconfig-need");
 
         // CCS 21 的形态：只有 CLI。
         let cli_only = root.join("sysconfig_1.28.0");
@@ -4949,8 +4966,6 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
             normalize_sysconfig_path(&cli_only.join("sysconfig_cli.bat"), SysConfigNeed::Convert),
             Some(cli_only)
         );
-
-        fs::remove_dir_all(root).unwrap();
     }
 
     /// 装了两代 CCS 的机器上，SysConfig 必须挑当前这套 CCS 自带的那一份。
@@ -4960,7 +4975,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
     /// 或构建结果都可能对不上（真机上装了 12.8.1 和 21.0.0，实测踩到）。
     #[test]
     fn prefers_the_sysconfig_bundled_with_the_selected_ccs() {
-        let root = temp_dir("sysconfig-per-ccs");
+        let root = TempDir::new("sysconfig-per-ccs");
 
         // 两套 CCS，各自带一份版本不同的 SysConfig。
         for (ccs, version) in [
@@ -4989,8 +5004,6 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
             found.ends_with("sysconfig_1.28.0"),
             "选了 CCS 21.0.0 却拿到 {found:?}"
         );
-
-        fs::remove_dir_all(root).unwrap();
     }
 
     /// 自动检测「先找到先用」不按版本挑（CCS 12 建的工程通常还得用 CCS 12 打开），
@@ -5024,7 +5037,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
     /// 单 Target 工程不该冒出多 Target 的警告。
     #[test]
     fn does_not_warn_about_targets_for_a_single_target_project() {
-        let root = temp_dir("keil-single-target");
+        let root = TempDir::new("keil-single-target");
         fs::write(root.join("main.c"), "int main(void){return 0;}").unwrap();
         fs::write(
             root.join("Solo.uvprojx"),
@@ -5038,13 +5051,12 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
             "{:?}",
             result.warnings
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     /// 工程目录之外的 include 目录不会随工程复制，转换后必然丢失，得让用户知道。
     #[test]
     fn reports_include_paths_that_leave_the_project_directory() {
-        let root = temp_dir("keil-include-paths");
+        let root = TempDir::new("keil-include-paths");
         let escaping = escaping_include_paths(
             &root,
             &[
@@ -5083,7 +5095,6 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
             !escaping.iter().any(|value| value.is_empty()),
             "{escaping:?}"
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -5179,7 +5190,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
     /// 三个 job 依然全绿。用合成 SDK 把这条链路钉住。
     #[test]
     fn converts_a_keil_project_against_a_synthetic_sdk() {
-        let root = temp_dir("e2e-keil-to-ccs");
+        let root = TempDir::new("e2e-keil-to-ccs");
         let sdk = synthetic_sdk(&root, "MSPM0G3507");
         let project = synthetic_keil_project(&root);
         let output = root.join("output");
@@ -5225,8 +5236,6 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
             .filter(|name| name.contains("ti-toolbox-"))
             .collect();
         assert!(leftovers.is_empty(), "暂存目录残留：{leftovers:?}");
-
-        fs::remove_dir_all(root).unwrap();
     }
 
     /// 工程描述文件是不可信输入。Windows 上 `root.join("C:\\...")` 会整体替换成那个
@@ -5234,7 +5243,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
     /// 文件收进输出，用户再把结果打包发回去。
     #[test]
     fn refuses_source_paths_that_escape_the_project_directory() {
-        let root = temp_dir("e2e-path-escape");
+        let root = TempDir::new("e2e-path-escape");
         let sdk = synthetic_sdk(&root, "MSPM0G3507");
         let project = synthetic_keil_project(&root);
         let output = root.join("output");
@@ -5284,7 +5293,6 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
         assert!(output.join("src/main.c").is_file());
         // 探针文件建在 temp 根下（要爬两层才够得着），得单独清掉。
         let _ = fs::remove_file(&secret);
-        fs::remove_dir_all(root).unwrap();
     }
 
     /// 回归：TI SDK 自带的 Keil 样例是 `<工程根>/keil/x.uvprojx` + `..\empty.c` 这个布局，
@@ -5293,7 +5301,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
     /// 官方样例工程一个都转不了（真机跑 SDK 2.10.00.04 的 empty 样例时踩到）。
     #[test]
     fn converts_the_layout_ti_ships_where_sources_live_one_level_above_the_uvprojx() {
-        let root = temp_dir("e2e-ti-layout");
+        let root = TempDir::new("e2e-ti-layout");
         let sdk = synthetic_sdk(&root, "MSPM0G3507");
         // 工程根放源文件，.uvprojx 单独放在 keil\ 子目录里。
         let family = root.join("empty");
@@ -5333,14 +5341,13 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
             !warnings.contains("工程目录之外"),
             "合法的 TI 布局被当成越界：{warnings}"
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     /// 少几个头文件还能救，少一大半源文件就是工程层级对不上，转出来必然链接失败——
     /// 与其交付一个「转换成功」的残缺工程，不如当场停下来。
     #[test]
     fn stops_when_most_source_files_cannot_be_located() {
-        let root = temp_dir("e2e-mostly-missing");
+        let root = TempDir::new("e2e-mostly-missing");
         let sdk = synthetic_sdk(&root, "MSPM0G3507");
         let project = synthetic_keil_project(&root);
         let output = root.join("output");
@@ -5365,13 +5372,12 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
         assert!(error.contains("解压层级"), "提示要能指导用户：{error}");
         // 失败后不能把半成品留在盘上。
         assert!(!output.exists(), "失败后输出目录不该存在");
-        fs::remove_dir_all(root).unwrap();
     }
 
     /// 「不覆盖用户已有内容」是这个工具对外承诺过的安全属性，必须有测试钉住。
     #[test]
     fn refuses_to_convert_into_a_non_empty_directory_and_leaves_nothing_behind() {
-        let root = temp_dir("e2e-non-empty-output");
+        let root = TempDir::new("e2e-non-empty-output");
         let sdk = synthetic_sdk(&root, "MSPM0G3507");
         let project = synthetic_keil_project(&root);
         let output = root.join("output");
@@ -5401,14 +5407,12 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
             .filter(|name| name.contains("ti-toolbox-"))
             .collect();
         assert!(leftovers.is_empty(), "失败后暂存目录残留：{leftovers:?}");
-
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     #[ignore = "需要真实 SDK 与样例工程，用 --ignored 运行，见 fixture()"]
     fn converts_the_sample_ccs_project_to_keil() {
-        let output = temp_dir("ccs-to-keil").join("output");
+        let output = TempDir::new("ccs-to-keil").join("output");
         let report = convert_project(&ConversionRequest {
             project_path: fixture("TI_TOOLBOX_TEST_CCS_PROJECT"),
             sdk_path: fixture("TI_TOOLBOX_TEST_SDK"),
@@ -5441,7 +5445,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
     #[test]
     #[ignore = "需要真实 SDK 与 DFP pack，用 --ignored 运行，见 fixture()"]
     fn ccs_to_keil_includes_sysconfig_files_generated_under_debug() {
-        let root = temp_dir("ccs-sysconfig");
+        let root = TempDir::new("ccs-sysconfig");
         let input = root.join("input");
         let output = root.join("output");
         fs::create_dir_all(input.join("Debug/syscfg")).unwrap();
@@ -5529,13 +5533,12 @@ void SYSCFG_DL_init(void);"#,
         let generated_header =
             fs::read_to_string(output.join("src/generated/ti_msp_dl_config.h")).unwrap();
         assert!(generated_header.contains("defined(__ARMCC_VERSION)"));
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     #[ignore = "需要真实 SDK 与样例工程，用 --ignored 运行，见 fixture()"]
     fn converts_the_sample_keil_project_to_ccs() {
-        let output = temp_dir("keil-to-ccs").join("output");
+        let output = TempDir::new("keil-to-ccs").join("output");
         let report = convert_project(&ConversionRequest {
             project_path: fixture("TI_TOOLBOX_TEST_KEIL_PROJECT"),
             sdk_path: fixture("TI_TOOLBOX_TEST_SDK"),
@@ -5575,7 +5578,7 @@ demo.out: $(OBJS) $(GEN_CMDS)
 
     #[test]
     fn finds_imported_ccs_project_in_new_and_ccs12_workspaces() {
-        let root = temp_dir("ccs-workspaces");
+        let root = TempDir::new("ccs-workspaces");
         let workspace = root.join("workspace");
         let metadata = root.join("metadata");
         let new_project = workspace.join("new-project");
@@ -5593,8 +5596,6 @@ demo.out: $(OBJS) $(GEN_CMDS)
             find_imported_ccs_project(&workspace, &metadata, "ccs12-project").unwrap(),
             ccs12_project
         );
-
-        fs::remove_dir_all(root).unwrap();
     }
 
     /// 日志里的汇总行是判定 Keil 构建成败的一半依据（另一半是 UV4 的退出码，
@@ -5619,7 +5620,7 @@ Build Time Elapsed: 00:00:01"#
 
     #[test]
     fn accepts_ccs_and_keil_install_roots() {
-        let root = temp_dir("toolchains");
+        let root = TempDir::new("toolchains");
         let ccs = root.join("ccs");
         let theia = ccs.join("theia");
         let ccs12 = root.join("ccs12");
@@ -5655,12 +5656,11 @@ Build Time Elapsed: 00:00:01"#
             ccs_application(&ccs.join("eclipse/ccs-serverc.exe"), "buildProject"),
             "com.ti.ccs.apps.buildProject"
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn searches_tool_directories_only_to_the_selected_depth() {
-        let root = temp_dir("nested-toolchain");
+        let root = TempDir::new("nested-toolchain");
         let nested = root.join("one/two/three");
         fs::create_dir_all(&nested).unwrap();
         fs::write(nested.join("UV4.exe"), "fixture").unwrap();
@@ -5668,7 +5668,6 @@ Build Time Elapsed: 00:00:01"#
         assert!(locate_uv4(&root, 0).is_err());
         assert!(locate_uv4(&root, 2).is_err());
         assert_eq!(locate_uv4(&root, 3).unwrap(), nested.join("UV4.exe"));
-        fs::remove_dir_all(root).unwrap();
     }
 
     /// 层级上限是 `C:\Program Files` 这类目录上不退化成全盘扫描的唯一保障，
@@ -5684,10 +5683,9 @@ Build Time Elapsed: 00:00:01"#
 
     #[test]
     fn reports_an_unreadable_tool_search_root() {
-        let root = temp_dir("missing-tool-root");
+        let root = TempDir::new("missing-tool-root");
         let missing = root.join("not-created");
         assert!(find_tool_bounded(&missing, &["UV4.exe"], 2).is_err());
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -5698,9 +5696,8 @@ Build Time Elapsed: 00:00:01"#
         cleanup_validation_copy(&validation).unwrap();
         assert!(!validation.exists());
 
-        let unrelated = temp_dir("unrelated");
+        let unrelated = TempDir::new("unrelated");
         assert!(cleanup_validation_copy(&unrelated).is_err());
-        fs::remove_dir_all(unrelated).unwrap();
     }
 
     /// 前端靠「错误信息等于 BUILD_CANCELLED」把取消和真正的构建失败区分开，
@@ -5767,7 +5764,7 @@ Build Time Elapsed: 00:00:01"#
         //
         // cmd 把 ping 的输出重定向进 marker，ping 跑一分钟期间这个文件一直被占用。
         // 用「文件能不能删掉」当探针：孙进程活着就删不掉，被连带杀掉之后才能删。
-        let dir = temp_dir("kill-tree");
+        let dir = TempDir::new("kill-tree");
         let marker = dir.join("grandchild.txt");
         let marker_arg = marker.to_string_lossy().into_owned();
 
@@ -5811,7 +5808,6 @@ Build Time Elapsed: 00:00:01"#
         }
         if !ready {
             kill_process_tree(&mut child);
-            let _ = fs::remove_dir_all(&dir);
             panic!("孙进程没跑起来占住文件，这条测试就没有意义");
         }
 
@@ -5826,7 +5822,6 @@ Build Time Elapsed: 00:00:01"#
             }
             thread::sleep(Duration::from_millis(100));
         }
-        let _ = fs::remove_dir_all(&dir);
         assert!(
             removable,
             "孙进程仍占着 {}，说明只杀了壳进程",
