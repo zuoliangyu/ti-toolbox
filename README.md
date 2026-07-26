@@ -2,7 +2,7 @@
 
 TI工具箱是一款面向 MSPM0 开发者的 Windows 桌面工具，可在 CCS 和 Keil 工程之间双向转换，并自动检测开发环境、验证转换前后的构建结果。它还可以将 TI SysConfig 一键配置到 Keil Tools 菜单。
 
-当前版本：`1.0.0`
+当前版本：`1.0.1`
 
 [下载最新版](https://github.com/zuoliangyu/ti-toolbox/releases/latest) · [查看更新日志](CHANGELOG.md)
 
@@ -40,7 +40,7 @@ TI工具箱是一款面向 MSPM0 开发者的 Windows 桌面工具，可在 CCS 
 ## 快速开始
 
 1. 打开顶部的“工程互转”，选择 CCS 或 Keil 工程目录。
-2. 点击“解析工程”，确认自动检测到的 SDK、Pack、CCS、Keil 和 SysConfig 路径。
+2. 点击“解析工程”，确认自动检测到的 SDK、Pack、CCS、Keil 和 SysConfig 路径；路径也可直接粘贴或点击“浏览”选择。Keil 常见安装位置为 `D:\Keil_v5`，Pack 常见位置为 `D:\Keil_v5\ARM\Packs\TexasInstruments\MSPM0G1X0X_G3X0X_DFP\1.3.1`。
 3. CCS → Keil 必须先通过“严格构建验证”；Keil → CCS 可按需验证源工程。
 4. 选择一个不存在或内容为空的输出目录，然后开始转换。
 5. 如果已安装目标 IDE，工具会在转换完成后继续验证生成的工程。
@@ -65,7 +65,7 @@ CCS → Keil 时，如果工程使用了 SysConfig，请先在 CCS 中构建一�
 此功能不需要先选择工程，但需要 MSPM0 SDK、Keil MDK 和带图形界面的 SysConfig：
 
 1. 打开顶部的“一键配置环境”。
-2. 确认工具自动检测到的 SDK、Keil 和 SysConfig 路径，未识别时可手动选择。
+2. 确认工具自动检测到的 SDK、Keil 和 SysConfig 路径，未识别时可直接粘贴路径或点击“浏览”选择；Keil 常见安装位置为 `D:\Keil_v5`。
 3. 点击“一键配置 Keil TI 环境”，确认后等待配置完成。
 
 工具会更新 SDK 中的 Keil SysConfig 配置，并写入当前用户的 Keil Tools 菜单。修改 SDK 文件前会创建 `.ti-toolbox.bak` 备份，已有的其他 Keil Tools 项目不会被覆盖。

@@ -110,7 +110,7 @@ app.innerHTML = `
       <div class="local-note"><span></span><strong>所有操作均在本机完成</strong></div>
     </aside>
 
-    <section class="app-workspace">
+    <section class="app-workspace" id="app-workspace">
 
     <dialog class="about-dialog" id="about-dialog" aria-labelledby="about-title">
       <div class="about-heading">
@@ -124,7 +124,7 @@ app.innerHTML = `
       <form method="dialog"><button value="close">关闭</button></form>
     </dialog>
 
-    <header class="workspace-header">
+    <header class="workspace-header" id="workspace-header">
       <div>
         <h1 id="hero-title">CCS ↔ Keil 工程互转</h1>
       </div>
@@ -159,7 +159,7 @@ app.innerHTML = `
             </header>
             <label>
               <span>工程目录</span>
-              <div class="path-control"><input id="project-path" readonly placeholder="CCS 目录含 .cproject；Keil 目录含 .uvprojx" /><button id="pick-project">选择工程</button></div>
+              <div class="path-control"><input id="project-path" placeholder="CCS 目录含 .cproject；Keil 目录含 .uvprojx" /><button id="pick-project">选择工程</button></div>
             </label>
             <div class="build-mode">
               <label>
@@ -180,7 +180,7 @@ app.innerHTML = `
             </header>
             <label>
               <span>目标工程目录</span>
-              <div class="path-control"><input id="output-path" readonly placeholder="请选择不存在或完全空白的目录" /><button id="pick-output">选择目录</button></div>
+              <div class="path-control"><input id="output-path" placeholder="请选择不存在或完全空白的目录" /><button id="pick-output">选择目录</button></div>
             </label>
           </section>
         </div>
@@ -195,24 +195,25 @@ app.innerHTML = `
           <div class="field-grid">
             <label>
               <span>MSPM0 SDK 根目录（必需）</span>
-              <div class="path-control"><input id="sdk-path" readonly placeholder="包含 .metadata/product.json 的目录" /><button id="pick-sdk">浏览</button></div>
+              <div class="path-control"><input id="sdk-path" placeholder="包含 .metadata/product.json 的目录" /><button id="pick-sdk">浏览</button></div>
             </label>
             <label>
               <span id="pack-label">CMSIS Pack（CCS → Keil 必需）</span>
-              <div class="path-control"><input id="pack-path" readonly placeholder="自动检测已安装 Pack，或选择 .pack/.pdsc" /><button id="pick-pack">浏览</button></div>
-              <small class="field-hint">可选择 TexasInstruments Pack 目录、.pack 或 .pdsc 文件。</small>
+              <div class="path-control"><input id="pack-path" placeholder="例如 D:\\Keil_v5\\ARM\\Packs\\TexasInstruments\\MSPM0G1X0X_G3X0X_DFP\\1.3.1" /><button id="pick-pack">浏览</button></div>
+              <small class="field-hint">常见位置：D:\\Keil_v5\\ARM\\Packs\\TexasInstruments\\MSPM0G1X0X_G3X0X_DFP\\1.3.1，也可选择 .pack/.pdsc 文件。</small>
             </label>
             <label class="conversion-only-field">
               <span>CCS 安装目录（CCS → Keil 必需）</span>
-              <div class="path-control"><input id="ccs-path" readonly placeholder="例如 D:\\ti\\ccs2100\\ccs\\theia" /><button id="pick-ccs">浏览</button></div>
+              <div class="path-control"><input id="ccs-path" placeholder="例如 D:\\ti\\ccs2100\\ccs\\theia" /><button id="pick-ccs">浏览</button></div>
             </label>
             <label>
               <span id="keil-label">Keil 安装目录（可选）</span>
-              <div class="path-control"><input id="keil-path" readonly placeholder="例如 D:\\Keil_v5" /><button id="pick-keil">浏览</button></div>
+              <div class="path-control"><input id="keil-path" placeholder="例如 D:\\Keil_v5" /><button id="pick-keil">浏览</button></div>
+              <small class="field-hint">常见安装位置：D:\\Keil_v5。</small>
             </label>
             <label>
               <span id="sysconfig-label">SysConfig 根目录（可选）</span>
-              <div class="path-control"><input id="sysconfig-path" readonly placeholder="需包含 sysconfig_gui.bat 与 sysconfig_cli.bat" /><button id="pick-sysconfig">浏览</button></div>
+              <div class="path-control"><input id="sysconfig-path" placeholder="需包含 sysconfig_gui.bat 与 sysconfig_cli.bat" /><button id="pick-sysconfig">浏览</button></div>
             </label>
             <label class="search-depth-field">
               <span>工具目录向下搜索层级</span>
@@ -253,6 +254,8 @@ app.innerHTML = `
       </section>
 
     </main>
+
+    <div class="workspace-resizer" id="workspace-resizer" role="separator" aria-label="调整左右面板宽度" aria-orientation="vertical" tabindex="0"></div>
 
     <section class="terminal-panel" aria-label="运行日志">
       <header>
@@ -300,6 +303,9 @@ const terminalLog = element<HTMLPreElement>("terminal-log");
 const terminalState = element<HTMLElement>("terminal-state");
 const terminalContext = element<HTMLElement>("terminal-context");
 const logTitle = element<HTMLElement>("log-title");
+const workspace = element<HTMLElement>("app-workspace");
+const workspaceHeader = element<HTMLElement>("workspace-header");
+const workspaceResizer = element<HTMLElement>("workspace-resizer");
 
 let environment: EnvironmentDiscovery | null = null;
 let setupEnvironment: KeilEnvironmentDiscovery | null = null;
@@ -346,6 +352,25 @@ element("check-update").addEventListener("click", () => void checkForUpdates(tru
 element("show-about").addEventListener("click", () => aboutDialog.showModal());
 element("author-bilibili").addEventListener("click", () => void openExternalLink("https://space.bilibili.com/27619688"));
 element("project-github").addEventListener("click", () => void openExternalLink("https://github.com/zuoliangyu/ti-toolbox"));
+
+workspaceResizer.addEventListener("pointerdown", (event) => {
+  workspaceResizer.setPointerCapture(event.pointerId);
+  document.body.classList.add("is-resizing");
+});
+workspaceResizer.addEventListener("pointermove", (event) => {
+  if (!workspaceResizer.hasPointerCapture(event.pointerId)) return;
+  setWorkspacePanelWidth(event.clientX - workspace.getBoundingClientRect().left);
+});
+workspaceResizer.addEventListener("pointerup", (event) => {
+  workspaceResizer.releasePointerCapture(event.pointerId);
+  document.body.classList.remove("is-resizing");
+});
+workspaceResizer.addEventListener("pointercancel", () => document.body.classList.remove("is-resizing"));
+workspaceResizer.addEventListener("keydown", (event) => {
+  if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+  event.preventDefault();
+  setWorkspacePanelWidth(workspaceHeader.getBoundingClientRect().width + (event.key === "ArrowLeft" ? -20 : 20));
+});
 
 element("pick-sdk").addEventListener("click", async () => {
   const selected = await open({ directory: true, multiple: false, defaultPath: sdkInput.value || undefined });
@@ -417,6 +442,51 @@ toolSearchDepth.addEventListener("change", async () => {
   if (inspection || appMode === "setup") await detectEnvironment();
 });
 
+const environmentPathInputs: Array<[HTMLInputElement, string]> = [
+  [sdkInput, "sdkPath"],
+  [packInput, "packPath"],
+  [ccsInput, "ccsPath"],
+  [keilInput, "keilPath"],
+  [sysconfigInput, "sysconfigPath"],
+];
+environmentPathInputs.forEach(([input, storageKey]) => {
+  input.addEventListener("input", () => {
+    environment = null;
+    setupEnvironment = null;
+    markStep("resource", "idle");
+    updateActionState();
+  });
+  input.addEventListener("change", async () => {
+    input.value = input.value.trim();
+    saveSetting(storageKey, input.value);
+    await discardSourceValidation();
+  });
+});
+
+projectInput.addEventListener("input", () => {
+  inspection = null;
+  environment = null;
+  markStep("project", "idle");
+  markStep("resource", "idle");
+  updateActionState();
+});
+projectInput.addEventListener("change", () => {
+  projectInput.value = projectInput.value.trim();
+});
+outputInput.addEventListener("input", () => {
+  markStep("output", outputInput.value.trim() ? "ready" : "idle");
+  updateActionState();
+});
+outputInput.addEventListener("change", () => {
+  outputInput.value = outputInput.value.trim();
+  showStatus(
+    outputInput.value ? "输出目录已设置" : "尚未设置输出目录",
+    outputInput.value ? "目标工程将写入指定的空目录。" : "请输入或选择一个不存在或完全空白的目录。",
+    !outputInput.value,
+  );
+  updateActionState();
+});
+
 element("pick-project").addEventListener("click", async () => {
   const selected = await open({ directory: true, multiple: false, defaultPath: projectInput.value || undefined });
   if (typeof selected === "string") {
@@ -447,7 +517,18 @@ packDownloadButton.addEventListener("click", openPackDownload);
 validateSourceButton.addEventListener("click", validateSourceProject);
 ccsBuildMode.addEventListener("change", () => void discardSourceValidation());
 convertButton.addEventListener("click", convertProject);
+setWorkspacePanelWidth(workspaceHeader.getBoundingClientRect().width);
 void setMode(appMode).then(() => checkForUpdates());
+
+function setWorkspacePanelWidth(width: number): void {
+  const min = 300;
+  const max = Math.max(min, workspace.clientWidth - 320);
+  const value = Math.min(max, Math.max(min, width));
+  workspace.style.setProperty("--workspace-panel-width", `${value}px`);
+  workspaceResizer.setAttribute("aria-valuemin", String(min));
+  workspaceResizer.setAttribute("aria-valuemax", String(max));
+  workspaceResizer.setAttribute("aria-valuenow", String(Math.round(value)));
+}
 
 async function checkForUpdates(manual = false): Promise<void> {
   let installing = false;
