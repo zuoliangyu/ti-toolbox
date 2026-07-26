@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs::{self, File},
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, ErrorKind, Read},
     path::{Component, Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     sync::mpsc,
@@ -996,9 +996,11 @@ fn validate_ccs_build(
         .transpose()?
         .flatten();
     let import_location = projectspec.as_deref().unwrap_or(project_root);
-    let temp = unique_temp_dir("ccs-validation");
-    let metadata = temp.join("metadata");
-    let workspace = temp.join("workspace");
+    sweep_stale_validation_dirs();
+    let mut temp = ScopedDir::create(unique_temp_dir("ccs-validation"))?;
+    let temp_path = temp.path().to_path_buf();
+    let metadata = temp_path.join("metadata");
+    let workspace = temp_path.join("workspace");
     fs::create_dir_all(&metadata).map_err(|error| error.to_string())?;
     fs::create_dir_all(&workspace).map_err(|error| error.to_string())?;
 
@@ -1054,7 +1056,7 @@ fn validate_ccs_build(
         )?;
         let normal_success = clean.status.success() && full.status.success();
         let mut log = format!("{}\n{}", clean.log, full.log);
-        let normal_success = normal_success && log.contains("0 out of 1 projects have errors");
+        let normal_success = normal_success && ccs_reported_no_errors(&log);
         if !normal_success {
             return Ok(BuildValidationReport {
                 success: false,
@@ -1071,10 +1073,10 @@ fn validate_ccs_build(
         } else {
             project_root.to_path_buf()
         };
-        let build_dir = find_ccs_build_dir(&built_project, 4)?
+        let build_dir = find_ccs_build_dir(&built_project, 4)
             .ok_or("CCS 构建成功，但未找到生成的 makefile/ccsObjs.opt")?;
         progress("\n===== CCS 严格编译验证（链接时保留未使用 section）=====\n");
-        let strict = run_strict_ccs_link(&gmake, &build_dir, &temp, progress)?;
+        let strict = run_strict_ccs_link(&gmake, &build_dir, &temp_path, progress)?;
         let CommandResult {
             status,
             log: strict_log,
@@ -1096,16 +1098,37 @@ fn validate_ccs_build(
             validated_project_path: (success && uses_temp_project)
                 .then(|| built_project.to_string_lossy().into_owned()),
             cleanup_path: (success && uses_temp_project)
-                .then(|| temp.to_string_lossy().into_owned()),
+                .then(|| temp_path.to_string_lossy().into_owned()),
         })
     })();
-    let keep_temp = result
+    // 只有「校验通过且工程是拷进临时目录的」这一种情况需要把目录留着——前端还要拿它去
+    // 打开构建产物，之后再调 cleanup_validation_copy 收尾。其余所有路径（含中途 `?` 早退）
+    // 都由 ScopedDir 的 Drop 负责删掉。
+    if result
         .as_ref()
-        .is_ok_and(|report| report.success && uses_temp_project);
-    if !keep_temp {
-        let _ = fs::remove_dir_all(&temp);
+        .is_ok_and(|report| report.success && uses_temp_project)
+    {
+        temp.keep();
     }
     result
+}
+
+/// CCS 在构建收尾时会打印 `N out of M projects have errors`。
+/// 这里原先硬匹配整句 `0 out of 1 projects have errors`：工程一旦带上被引用的子工程，
+/// M 就不再是 1，一次干净的构建反而会被判成失败。只认前面那个计数，总数不作要求。
+fn ccs_reported_no_errors(log: &str) -> bool {
+    log.lines().any(|line| {
+        let Some((head, tail)) = line.split_once(" out of ") else {
+            return false;
+        };
+        // `10 out of ...` 里的 0 不算，所以要取「空白分隔的最后一段」而不是看结尾字符。
+        head.split_whitespace().next_back() == Some("0")
+            && tail.split_once(' ').is_some_and(|(total, rest)| {
+                !total.is_empty()
+                    && total.bytes().all(|byte| byte.is_ascii_digit())
+                    && rest.trim_end().starts_with("projects have errors")
+            })
+    })
 }
 
 fn run_ccs(
@@ -1125,7 +1148,7 @@ fn run_ccs(
         .arg("-ccs.defaultImportDestination")
         .arg(workspace)
         .args(arguments);
-    run_streaming_command(&mut command, progress).map_err(|error| format!("无法启动 CCS：{error}"))
+    run_streaming_command(&mut command, progress).map_err(|error| format!("CCS 调用失败：{error}"))
 }
 
 fn ccs_application(server: &Path, application: &str) -> String {
@@ -1160,7 +1183,7 @@ fn run_strict_ccs_link(
         .args(["-r", "-O"])
         .current_dir(build_dir);
     let output = run_streaming_command(&mut command, progress)
-        .map_err(|error| format!("无法启动 CCS 严格链接：{error}"));
+        .map_err(|error| format!("CCS 严格链接失败：{error}"));
     let _ = fs::remove_file(&strict_makefile);
     for artifact in artifacts {
         let _ = fs::remove_file(build_dir.join(artifact));
@@ -1217,9 +1240,19 @@ fn validate_keil_build(
         .parent()
         .unwrap_or(Path::new("."))
         .join("ti-toolbox-keil-build.log");
-    let _ = fs::remove_file(&log_path);
+    // 下面靠日志内容判定成败，所以删不掉旧日志就必须停在这里：残留的上一次日志里
+    // 既有 "Build Time Elapsed:" 也有 " - 0 Error(s),"，这一次哪怕根本没跑起来，
+    // 轮询也会立刻读到那份旧内容并判成「构建通过」。
+    if let Err(error) = fs::remove_file(&log_path) {
+        if error.kind() != ErrorKind::NotFound {
+            return Err(format!(
+                "无法清除上一次的 Keil 构建日志 {}：{error}",
+                log_path.display()
+            ));
+        }
+    }
     progress("===== Keil Build =====\n");
-    Command::new(&uv4)
+    let status = Command::new(&uv4)
         .arg("-b")
         .arg(&project)
         .arg("-o")
@@ -1249,7 +1282,11 @@ fn validate_keil_build(
         }
         thread::sleep(Duration::from_millis(200));
     };
-    let success = keil_log_succeeded(&log);
+    // UV4 -b 的退出码：0 = 没有错误也没有警告，1 = 只有警告，>= 2 一律代表出错
+    // （2 错误、3 致命错误、11/12/15 打不开工程或设备库等）。
+    // 日志里的 " - 0 Error(s)," 只说明「某个 target 的汇总行报了 0 个错误」，
+    // 许可证不可用、工程打不开这类问题压根不会写成那种形状，所以两边都要看。
+    let success = status.code().is_some_and(|code| code <= 1) && keil_log_succeeded(&log);
     Ok(BuildValidationReport {
         success,
         summary: if success {
@@ -1324,11 +1361,21 @@ fn find_tool_bounded(
     file_names: &[&str],
     depth: u8,
 ) -> Result<Option<PathBuf>, String> {
+    let mut visited = HashSet::new();
     let mut directories = vec![root.to_path_buf()];
     for level in 0..=depth {
         directories.sort();
         let mut next = Vec::new();
         for directory in directories {
+            // 跟随链接就必须防打转：两个互指的 junction 会让下面这轮无限展开。
+            // 按 canonicalize 后的真实路径去重，顺带避免同一个目录被多条链接重复遍历。
+            // canonicalize 失败就退回原路径，至少还能挡住字面重复。
+            let identity = directory
+                .canonicalize()
+                .unwrap_or_else(|_| directory.clone());
+            if !visited.insert(identity) {
+                continue;
+            }
             let entries = match fs::read_dir(&directory) {
                 Ok(entries) => entries,
                 Err(error) if directory == root => {
@@ -1351,8 +1398,15 @@ fn find_tool_bounded(
                 {
                     return Ok(Some(entry.path()));
                 }
-                if level < depth && file_type.is_dir() {
-                    next.push(entry.path());
+                if level < depth {
+                    // Windows 上 junction 和目录 symlink 的 file_type 既不是 file 也不是 dir，
+                    // 只按 is_dir() 判会把「装在链接后面的那半棵树」整个漏掉——把 CCS 安装到
+                    // D 盘再从 C:\ti 建 junction 是常见做法。链接才额外 stat 一次目标，
+                    // 普通目录仍然只用枚举时就已经拿到的 file_type，不多付 syscall。
+                    let path = entry.path();
+                    if file_type.is_dir() || (file_type.is_symlink() && path.is_dir()) {
+                        next.push(path);
+                    }
                 }
             }
         }
@@ -1361,12 +1415,17 @@ fn find_tool_bounded(
     Ok(None)
 }
 
-fn find_ccs_build_dir(root: &Path, depth: usize) -> Result<Option<PathBuf>, String> {
-    fn visit(
-        root: &Path,
-        depth: usize,
-        best: &mut Option<(SystemTime, PathBuf)>,
-    ) -> Result<(), String> {
+/// 在刚构建完的工程里找出 CCS 生成的构建目录（有 makefile + ccsObjs.opt 的那一层）。
+///
+/// 这里刻意不把 IO 错误往上抛：工程树里出现一个读不动的子目录（权限、正被杀毒软件占用、
+/// 或者恰好在遍历途中被清掉）是常事，而我们要找的东西通常就在 `Debug/` 这一层。
+/// 为了一个无关的子目录让整个构建校验失败，纯属自找麻烦——找不到时调用方自会报错。
+///
+/// 也刻意不跟随 junction / symlink：CCS 工程里常见指向 SDK 的链接，跟下去等于顺手
+/// 把半个 `C:\ti` 走一遍，而构建产物一定是真目录。（这一点和 [`find_tool_bounded`] 相反，
+/// 那边的搜索起点是用户选的安装目录，链接后面确实可能藏着工具本体。）
+fn find_ccs_build_dir(root: &Path, depth: usize) -> Option<PathBuf> {
+    fn visit(root: &Path, depth: usize, best: &mut Option<(SystemTime, PathBuf)>) {
         let makefile = root.join("makefile");
         if makefile.is_file() && root.join("ccsObjs.opt").is_file() {
             let modified = makefile
@@ -1377,25 +1436,22 @@ fn find_ccs_build_dir(root: &Path, depth: usize) -> Result<Option<PathBuf>, Stri
                 *best = Some((modified, root.to_path_buf()));
             }
         }
-        if depth == 0 || !root.is_dir() {
-            return Ok(());
+        if depth == 0 {
+            return;
         }
-        for entry in fs::read_dir(root).map_err(|error| error.to_string())? {
-            let entry = entry.map_err(|error| error.to_string())?;
-            if entry
-                .file_type()
-                .map_err(|error| error.to_string())?
-                .is_dir()
-            {
-                visit(&entry.path(), depth - 1, best)?;
+        let Ok(entries) = fs::read_dir(root) else {
+            return;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            if entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
+                visit(&entry.path(), depth - 1, best);
             }
         }
-        Ok(())
     }
 
     let mut best = None;
-    visit(root, depth, &mut best)?;
-    Ok(best.map(|(_, path)| path))
+    visit(root, depth, &mut best);
+    best.map(|(_, path)| path)
 }
 
 fn find_imported_ccs_project(
@@ -1416,6 +1472,67 @@ fn unique_temp_dir(name: &str) -> PathBuf {
         .map(|value| value.as_nanos())
         .unwrap_or_default();
     std::env::temp_dir().join(format!("ti-toolbox-{name}-{id}"))
+}
+
+/// 构建校验和转换用的中间目录动辄几百 MB。原先只在正常返回的路径上删，
+/// 中途 `?` 早退或 panic 都会把它留在盘上，长期用下来能堆到几个 GB。
+/// 交给 Drop 之后，无论怎么退出都会清掉；确实要保留时显式调用 [`ScopedDir::keep`]。
+struct ScopedDir {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl ScopedDir {
+    fn create(path: PathBuf) -> Result<Self, String> {
+        fs::create_dir_all(&path)
+            .map_err(|error| format!("无法创建目录 {}：{error}", path.display()))?;
+        Ok(Self { path, keep: false })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn keep(&mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for ScopedDir {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+/// 上一次运行被强杀（或成功后前端没来得及调 cleanup_validation_copy）时留下的验证目录
+/// 不会有人来收。每次开始新的 CCS 校验前扫一遍 %TEMP%，把一天以前的同前缀目录删掉。
+/// 阈值取一天：正常流程里前端在几分钟内就会清理，不会误删还在用的目录。
+fn sweep_stale_validation_dirs() {
+    const PREFIX: &str = "ti-toolbox-ccs-validation-";
+    const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+    let Ok(entries) = fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(PREFIX))
+        {
+            continue;
+        }
+        let age = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| SystemTime::now().duration_since(modified).ok());
+        if age.is_some_and(|age| age > MAX_AGE) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 fn run_streaming_command(
@@ -1459,11 +1576,33 @@ fn run_streaming_command(
     );
     drop(sender);
 
+    // CCS 会在等许可证、等一个已经死掉的子进程之类的情况下彻底卡住：管道既不出数据、
+    // 也不关闭。这时按 `for bytes in receiver` 收就会永远阻塞，整个校验任务挂死，
+    // 前端只剩一个转不完的「正在构建」，用户除了杀进程没有别的出路。
+    //
+    // 所以按「空闲时长」超时而不是总时长：只要还在往外吐日志就一直等（大工程编译几十分钟
+    // 也正常），连续这么久一个字节都没有才判定卡死并杀掉子进程。
+    const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+
     let mut log = String::new();
-    for bytes in receiver {
-        let chunk = String::from_utf8_lossy(&bytes);
-        progress(&chunk);
-        log.push_str(&chunk);
+    loop {
+        match receiver.recv_timeout(IDLE_TIMEOUT) {
+            Ok(bytes) => {
+                let chunk = String::from_utf8_lossy(&bytes);
+                progress(&chunk);
+                log.push_str(&chunk);
+            }
+            // 两个转发线程都退出了，说明 stdout/stderr 都已经关闭。
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "构建进程已经 {} 分钟没有任何输出，判定为卡死并已强制结束",
+                    IDLE_TIMEOUT.as_secs() / 60
+                ));
+            }
+        }
     }
     let status = child.wait().map_err(|error| error.to_string())?;
     Ok(CommandResult { status, log })
@@ -1500,37 +1639,33 @@ pub fn convert_project(request: &ConversionRequest) -> Result<ConversionReport, 
         ));
     }
     ensure_output_available(output_path)?;
-    let staging = staging_path(output_path);
-    fs::create_dir_all(&staging).map_err(|error| format!("无法创建输出目录：{error}"))?;
-    let result = (|| {
-        let copied = copy_project_sources(project_path, &inspection, &staging)?;
-        match inspection.kind {
-            ProjectKind::Ccs => generate_keil(
-                &inspection,
-                resources.as_ref().unwrap(),
-                sdk_path,
-                Path::new(&request.sysconfig_path),
-                &template_root,
-                &staging,
-                &copied,
-            ),
-            ProjectKind::Keil => generate_ccs(&inspection, &template_root, &staging, &copied),
-        }
-    })();
-    let (mut generated_files, mut warnings) = match result {
-        Ok(result) => result,
-        Err(error) => {
-            let _ = fs::remove_dir_all(&staging);
-            return Err(error);
-        }
+    // 转换先写进一个同级的隐藏暂存目录，最后整体改名过去，避免半成品被当成结果。
+    // 交给 ScopedDir 之后，中途任何一步 `?` 早退都会把暂存目录带走——原先只在
+    // 生成阶段失败时删，列文件、腾出输出目录、改名这三步失败都会把几百 MB 留在盘上。
+    let mut staging = ScopedDir::create(staging_path(output_path))?;
+    let staging_dir = staging.path().to_path_buf();
+    let copied = copy_project_sources(project_path, &inspection, &staging_dir)?;
+    let (mut generated_files, mut warnings) = match inspection.kind {
+        ProjectKind::Ccs => generate_keil(
+            &inspection,
+            resources.as_ref().unwrap(),
+            sdk_path,
+            Path::new(&request.sysconfig_path),
+            &template_root,
+            &staging_dir,
+            &copied,
+        )?,
+        ProjectKind::Keil => generate_ccs(&inspection, &template_root, &staging_dir, &copied)?,
     };
-    generated_files.extend(list_relative_files(&staging)?);
+    generated_files.extend(list_relative_files(&staging_dir)?);
     dedup(&mut generated_files);
     warnings.splice(0..0, inspection.warnings.clone());
     if output_path.exists() {
         fs::remove_dir(output_path).map_err(|error| format!("无法使用空输出目录：{error}"))?;
     }
-    fs::rename(&staging, output_path).map_err(|error| format!("无法完成输出：{error}"))?;
+    fs::rename(&staging_dir, output_path).map_err(|error| format!("无法完成输出：{error}"))?;
+    // 暂存目录已经改名成最终输出目录，再让 Drop 去删就是把刚交付的结果一起删掉。
+    staging.keep();
     Ok(ConversionReport {
         source_kind: inspection.kind,
         target_kind: inspection.target_kind,
@@ -2845,6 +2980,36 @@ mod tests {
         }
     }
 
+    /// 这个判定直接决定「构建通过 / 失败」，而它读的是 CCS 的自由格式日志。
+    /// 硬匹配 `0 out of 1` 曾经把带引用工程的干净构建判成失败，所以把形状钉死在这里。
+    #[test]
+    fn reads_the_ccs_project_error_count_for_any_total() {
+        for log in [
+            "0 out of 1 projects have errors",
+            "0 out of 3 projects have errors",
+            "**** Build Finished ****\n0 out of 12 projects have errors\n",
+            "[14:02:11] 0 out of 2 projects have errors",
+            "0 out of 1 projects have errors\r\n",
+        ] {
+            assert!(ccs_reported_no_errors(log), "{log:?} 应当判为无错误");
+        }
+
+        for log in [
+            "1 out of 1 projects have errors",
+            "2 out of 3 projects have errors",
+            // 前面那个计数必须是完整的一段，不能是别的数字的结尾。
+            "10 out of 12 projects have errors",
+            // 总数得是数字，避免把别的句子读成结论。
+            "0 out of some projects have errors",
+            "0 out of 1 projects have warnings",
+            // 日志里根本没有这一行时保持保守：不认为构建成功。
+            "**** Build Finished ****",
+            "",
+        ] {
+            assert!(!ccs_reported_no_errors(log), "{log:?} 不应当判为无错误");
+        }
+    }
+
     #[test]
     fn detects_ccs_and_keil_projects_from_a_directory() {
         let ccs = temp_dir("ccs");
@@ -3512,8 +3677,11 @@ demo.out: $(OBJS) $(GEN_CMDS)
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// 日志里的汇总行是判定 Keil 构建成败的一半依据（另一半是 UV4 的退出码，
+    /// 见 [`validate_keil_build`]）。汇总行本身覆盖不到「压根没构建起来」的情况——
+    /// 最后一条断言钉的就是这个：没有汇总行时必须判失败，而不是含糊地放过。
     #[test]
-    fn judges_keil_build_from_its_log_not_process_exit_code() {
+    fn reads_the_keil_error_count_from_its_build_log() {
         assert!(keil_log_succeeded(
             r#"".\Objects\demo.axf" - 0 Error(s), 0 Warning(s).
 Build Time Elapsed: 00:00:01"#
@@ -3523,6 +3691,10 @@ Build Time Elapsed: 00:00:01"#
 ".\Objects\demo.axf" - 1 Error(s), 0 Warning(s).
 Build Time Elapsed: 00:00:01"#
         ));
+        assert!(!keil_log_succeeded(
+            "*** Cannot open project file demo.uvprojx\nBuild Time Elapsed: 00:00:00"
+        ));
+        assert!(!keil_log_succeeded(""));
     }
 
     #[test]
