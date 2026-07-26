@@ -105,6 +105,7 @@ app.innerHTML = `
 
       <div class="sidebar-actions">
         <button id="check-update"><span aria-hidden="true">↑</span>检查更新</button>
+        <button id="show-resources"><span aria-hidden="true">?</span>教程与资源</button>
         <button id="show-about"><span aria-hidden="true">i</span>关于作者与项目</button>
       </div>
       <div class="local-note"><span></span><strong>所有操作均在本机完成</strong></div>
@@ -120,6 +121,16 @@ app.innerHTML = `
       <div class="about-links">
         <button type="button" id="author-bilibili"><strong>哔哩哔哩主页</strong><span>space.bilibili.com/27619688</span></button>
         <button type="button" id="project-github"><strong>GitHub 仓库</strong><span>github.com/zuoliangyu/ti-toolbox</span></button>
+      </div>
+      <form method="dialog"><button value="close">关闭</button></form>
+    </dialog>
+
+    <dialog class="about-dialog" id="resources-dialog" aria-labelledby="resources-title">
+      <h2 id="resources-title">教程与资源</h2>
+      <div class="about-links">
+        <button type="button" id="tutorial-bilibili"><strong>哔哩哔哩视频教程</strong><span>www.bilibili.com/video/BV1uB376hEBL</span></button>
+        <button type="button" id="tutorial-douyin"><strong>抖音视频教程</strong><span>v.douyin.com/hlehfwTYdcM</span></button>
+        <button type="button" id="resource-feishu"><strong>飞书资源文档</strong><span>my.feishu.cn/wiki/W2SXwSM0YiE7WykFMSlcrPqCnMg</span></button>
       </div>
       <form method="dialog"><button value="close">关闭</button></form>
     </dialog>
@@ -299,6 +310,7 @@ const packLabel = element<HTMLElement>("pack-label");
 const keilLabel = element<HTMLElement>("keil-label");
 const sysconfigLabel = element<HTMLElement>("sysconfig-label");
 const aboutDialog = element<HTMLDialogElement>("about-dialog");
+const resourcesDialog = element<HTMLDialogElement>("resources-dialog");
 const terminalLog = element<HTMLPreElement>("terminal-log");
 const terminalState = element<HTMLElement>("terminal-state");
 const terminalContext = element<HTMLElement>("terminal-context");
@@ -349,7 +361,11 @@ element("clear-log").addEventListener("click", () => {
   terminalLog.textContent = "";
 });
 element("check-update").addEventListener("click", () => void checkForUpdates(true));
+element("show-resources").addEventListener("click", () => resourcesDialog.showModal());
 element("show-about").addEventListener("click", () => aboutDialog.showModal());
+element("tutorial-bilibili").addEventListener("click", () => void openExternalLink("https://www.bilibili.com/video/BV1uB376hEBL/"));
+element("tutorial-douyin").addEventListener("click", () => void openExternalLink("https://v.douyin.com/hlehfwTYdcM/"));
+element("resource-feishu").addEventListener("click", () => void openExternalLink("https://my.feishu.cn/wiki/W2SXwSM0YiE7WykFMSlcrPqCnMg?from=from_copylink"));
 element("author-bilibili").addEventListener("click", () => void openExternalLink("https://space.bilibili.com/27619688"));
 element("project-github").addEventListener("click", () => void openExternalLink("https://github.com/zuoliangyu/ti-toolbox"));
 

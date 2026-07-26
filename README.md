@@ -2,9 +2,11 @@
 
 TI工具箱是一款面向 MSPM0 开发者的 Windows 桌面工具，可在 CCS 和 Keil 工程之间双向转换，并自动检测开发环境、验证转换前后的构建结果。它还可以将 TI SysConfig 一键配置到 Keil Tools 菜单。
 
-当前版本：`1.0.1`
+当前版本：`1.0.2`
 
 [下载最新版](https://github.com/zuoliangyu/ti-toolbox/releases/latest) · [查看更新日志](CHANGELOG.md)
+
+教程与资源：[哔哩哔哩视频](https://www.bilibili.com/video/BV1uB376hEBL/) · [抖音视频](https://v.douyin.com/hlehfwTYdcM/) · [飞书文档](https://my.feishu.cn/wiki/W2SXwSM0YiE7WykFMSlcrPqCnMg?from=from_copylink)
 
 ## 主要功能
 

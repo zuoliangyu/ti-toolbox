@@ -34,10 +34,14 @@ fn open_external_link(url: String) -> Result<(), String> {
     let allowed = url.starts_with("https://www.keil.arm.com/packs/")
         || matches!(
             url.as_str(),
-            "https://space.bilibili.com/27619688" | "https://github.com/zuoliangyu/ti-toolbox"
+            "https://space.bilibili.com/27619688"
+                | "https://github.com/zuoliangyu/ti-toolbox"
+                | "https://www.bilibili.com/video/BV1uB376hEBL/"
+                | "https://v.douyin.com/hlehfwTYdcM/"
+                | "https://my.feishu.cn/wiki/W2SXwSM0YiE7WykFMSlcrPqCnMg?from=from_copylink"
         );
     if !allowed {
-        return Err("只允许打开预设的官方页面".into());
+        return Err("只允许打开预设页面".into());
     }
     Command::new("rundll32.exe")
         .args(["url.dll,FileProtocolHandler", &url])

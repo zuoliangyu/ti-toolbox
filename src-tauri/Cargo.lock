@@ -3629,7 +3629,7 @@ dependencies = [
 
 [[package]]
 name = "ti-toolbox"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "serde_json",
  "tauri",
