@@ -60,10 +60,24 @@ code, pre { font-family: "Cascadia Code", Consolas, monospace; }
 .direction-box strong { font: 9px "Cascadia Code", Consolas, monospace; }
 .direction-box strong.ready { color: var(--blue); }
 .workspace-content { overflow: auto; grid-column: 1; grid-row: 2; border-right: 1px solid var(--line); padding: 14px 18px 22px; background: var(--surface); scrollbar-color: var(--line-strong) transparent; }
-.progress { display: none; }
+/* markStep() 一直在往 #*-progress 和 #*-step 上写 data-state，但整个 .progress 是
+   `display: none`，也没有任何 data-state 选择器——三步进度条从头到尾没人看得见。
+   下面把它接上：编号圆点跟着 idle / ready / complete / error 变色。 */
+.progress { display: flex; align-items: center; gap: 8px; margin-bottom: 16px; }
+.progress > div { display: flex; align-items: center; gap: 7px; }
+.progress b { display: grid; width: 17px; height: 17px; border: 1px solid var(--line-strong); border-radius: 50%; color: var(--muted); font: 9px "Cascadia Code", Consolas, monospace; place-items: center; }
+.progress strong { color: var(--muted); font-size: 9px; font-weight: 400; }
+.progress i { flex: 1; height: 1px; background: var(--line); }
+.progress > div[data-state="ready"] b { border-color: var(--blue); color: var(--blue); }
+.progress > div[data-state="complete"] b { border-color: var(--green); color: #0c0f11; background: var(--green); }
+.progress > div[data-state="error"] b { border-color: var(--red); color: var(--red); }
+.progress > div[data-state="ready"] strong, .progress > div[data-state="complete"] strong { color: var(--muted-strong); }
+.progress > div[data-state="error"] strong { color: #ff8a82; }
+/* 出错的那一节标题也跟着标红，进度条只说「第几步坏了」，这里说「坏在哪一块」。 */
+.workflow-section[data-state="error"] .section-title h2 { color: #ff8a82; }
 .segmented { display: grid; grid-template-columns: 1fr 1fr; gap: 3px; margin-bottom: 16px; border: 1px solid var(--line); border-radius: 7px; padding: 3px; background: var(--field); }
 .segmented button { border-color: transparent; background: transparent; }
-.segmented button.active { border-color: #74332f; color: #ff8a82; background: #321e1d; }
+.segmented button[aria-pressed="true"] { border-color: #74332f; color: #ff8a82; background: #321e1d; }
 .workflow-grid, .conversion-core { display: grid; gap: 0; }
 .workflow-section { border: 0; border-bottom: 1px solid var(--line); padding: 0 0 17px; background: transparent; }
 .workflow-section + .workflow-section { padding-top: 16px; }
@@ -148,7 +162,11 @@ body[data-mode="setup"] .workspace-header > div:first-child::before { content: "
 @media (max-width: 900px) {
   .app-sidebar { grid-template-columns: 158px minmax(330px, 1fr) auto; padding: 0 12px; }
   .mode-tabs button { min-width: 145px; padding: 0 12px; }
-  .sidebar-actions button:first-child { display: none; }
+  /* 这里原先是 `.sidebar-actions button:first-child { display: none }`，也就是把「检查更新」
+     整个藏掉。窗口最小宽度是 820px，这个断点在正常使用中就会命中——用户会莫名其妙找不到
+     检查更新的入口，而这是唯一的更新途径。改成压紧内边距，三个按钮都留着。 */
+  .sidebar-actions { gap: 3px; }
+  .sidebar-actions button { padding: 7px 7px; }
   .app-workspace { --workspace-panel-width: 360px; }
   .workspace-header { padding: 14px 14px 0; }
   .workspace-content { padding: 12px 14px 18px; }

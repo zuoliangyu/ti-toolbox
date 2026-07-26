@@ -149,9 +149,11 @@ app.innerHTML = `
     </header>
 
     <main class="workspace-content">
-      <div class="segmented conversion-only" aria-label="转换方向">
-        <button type="button" id="direction-ccs">CCS → Keil</button>
-        <button type="button" id="direction-keil">Keil → CCS</button>
+      <!-- 没有 role 的话，div 上的 aria-label 会被读屏软件忽略；两个按钮的选中态原先只体现在
+           .active 这个 class 上，读屏软件同样看不见，两个按钮听起来一模一样。 -->
+      <div class="segmented conversion-only" role="group" aria-label="转换方向">
+        <button type="button" id="direction-ccs" aria-pressed="false">CCS → Keil</button>
+        <button type="button" id="direction-keil" aria-pressed="false">Keil → CCS</button>
       </div>
       <nav class="progress conversion-only" aria-label="转换步骤">
         <div id="project-progress" data-state="idle"><b>1</b><span><strong>源工程</strong></span></div>
@@ -279,7 +281,10 @@ app.innerHTML = `
           <button type="button" id="clear-log">清空</button>
         </div>
       </header>
-      <pre id="terminal-log" aria-live="polite">READY  等待操作</pre>
+      <!-- aria-live 原本是 polite：一次 CCS 全量构建有几万行，读屏软件会把它们一行不落地念完，
+           期间用户什么也听不见、什么也做不了。构建结果由 #status 那个 role="status" 区域播报，
+           这里改成 role="log" + aria-live="off"：需要时可以自己 Tab 过来翻，但不主动打断。 -->
+      <pre id="terminal-log" role="log" aria-live="off" aria-label="构建日志" tabindex="0">READY  等待操作</pre>
       <footer><span><i></i><b id="terminal-state">就绪</b></span><span id="terminal-context">CCS ↔ Keil</span><span>本机操作</span></footer>
     </section>
 
@@ -867,8 +872,10 @@ async function inspectProject(): Promise<void> {
   try {
     inspection = await invoke<ProjectInspection>("inspect_project", { projectPath: projectInput.value });
     renderInspection(inspection);
-    element("direction-ccs").classList.toggle("active", inspection.kind === "ccs");
-    element("direction-keil").classList.toggle("active", inspection.kind === "keil");
+    // 选中态只用 aria-pressed 表达，样式跟着它走（和上面的 .mode-tabs 一个路子），
+    // 免得视觉高亮和无障碍状态各记一份、迟早对不上。
+    element("direction-ccs").setAttribute("aria-pressed", String(inspection.kind === "ccs"));
+    element("direction-keil").setAttribute("aria-pressed", String(inspection.kind === "keil"));
     directionView.textContent = `${kindLabel(inspection.kind)} → ${kindLabel(inspection.targetKind)}`;
     directionView.classList.add("ready");
     markStep("project", "ready");
@@ -880,6 +887,9 @@ async function inspectProject(): Promise<void> {
     inspectionView.textContent = errorMessage(error);
     directionView.textContent = "工程解析失败";
     directionView.classList.remove("ready");
+    // 解析失败就没有方向可言了，上一次成功解析留下的高亮要收回去。
+    element("direction-ccs").setAttribute("aria-pressed", "false");
+    element("direction-keil").setAttribute("aria-pressed", "false");
     markStep("project", "error");
     showStatus("工程解析失败", errorMessage(error), true);
   } finally {
