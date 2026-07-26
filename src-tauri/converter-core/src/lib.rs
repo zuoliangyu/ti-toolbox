@@ -233,7 +233,11 @@ pub fn discover_environment(request: &EnvironmentRequest) -> Result<EnvironmentD
                 .then(|| format!("https://www.keil.arm.com/packs/?q={}", inspection.device))
         });
 
-    let sysconfig = discover_sysconfig(&request.sysconfig_path, ccs.as_deref());
+    let sysconfig = discover_sysconfig(
+        &request.sysconfig_path,
+        ccs.as_deref(),
+        SysConfigNeed::Convert,
+    );
     if sysconfig.is_none() {
         warnings
             .push("未找到 SysConfig；已有生成文件不受影响，但无法一键配置 Keil SysConfig".into());
@@ -260,9 +264,11 @@ pub fn discover_environment(request: &EnvironmentRequest) -> Result<EnvironmentD
         keil_path: keil_root.as_ref().map(|path| path_text(path)),
         keil_executable: keil.as_ref().map(|path| path_text(path)),
         sysconfig_path: sysconfig.as_ref().map(|path| path_text(path)),
+        // 转换只用 CLI，而 CCS 20/21 自带的 SysConfig 根本没有 GUI 脚本，
+        // 这里报 GUI 路径的话，界面会显示一个并不存在的文件。
         sysconfig_executable: sysconfig
             .as_ref()
-            .map(|path| path_text(&sysconfig_gui_executable(path))),
+            .map(|path| path_text(&sysconfig_cli_executable(path))),
         warnings,
     })
 }
@@ -277,7 +283,11 @@ pub fn discover_keil_environment(
     // Keil 环境这条路径上没有 CCS 输入框，但 SysConfig 最常见的位置恰恰是 CCS 安装目录
     // 里那一份。这里顺手按默认位置找一次 CCS，找不到也不影响后面的 C:\ti 兜底。
     let ccs = discover_ccs("", request.search_depth);
-    let sysconfig = discover_sysconfig(&request.sysconfig_path, ccs.as_deref());
+    let sysconfig = discover_sysconfig(
+        &request.sysconfig_path,
+        ccs.as_deref(),
+        SysConfigNeed::KeilTools,
+    );
     let mut warnings = Vec::new();
     if sdk.is_none() {
         warnings.push("未找到 MSPM0 SDK；一键配置前需要手动选择".into());
@@ -498,23 +508,41 @@ fn pack_download_url(name: &str) -> String {
     )
 }
 
-fn discover_sysconfig(selected: &str, ccs_executable: Option<&Path>) -> Option<PathBuf> {
+fn discover_sysconfig(
+    selected: &str,
+    ccs_executable: Option<&Path>,
+    need: SysConfigNeed,
+) -> Option<PathBuf> {
     if !selected.is_empty() {
-        if let Some(path) = normalize_sysconfig_path(Path::new(selected)) {
+        if let Some(path) = normalize_sysconfig_path(Path::new(selected), need) {
             return Some(path);
         }
     }
-    let mut roots = Vec::new();
+    // 先只在当前这套 CCS 的安装目录里找。两代 CCS 各自带一份 SysConfig
+    // （12.8.1 是 `ccs\utils\sysconfig_1.21.0`，21.0.0 是 `ccs\utils\sysconfig_1.28.0`
+    // 外加安装根下的 `sysconfig_1.26.2`），装了两代的机器上，把所有候选混在一起再按
+    // 版本号取最大，会给 CCS 12 的工程配上 CCS 21 的 SysConfig——而 README 明确说过
+    // 版本必须和原工程一致，否则生成文件和外设配置都可能对不上。
+    //
+    // 只有本套 CCS 里一个都没有时，才退回到全盘扫描。
     if let Some(ccs) = ccs_executable {
         if let Some(root) = ccs.parent().and_then(Path::parent).and_then(Path::parent) {
-            roots.push(root.to_path_buf());
+            let mut bundled = Vec::new();
+            collect_sysconfig_paths(root, 2, need, &mut bundled);
+            if let Some(best) = pick_newest_sysconfig(bundled) {
+                return Some(best);
+            }
         }
     }
-    roots.extend(tool_install_roots("ti"));
     let mut candidates = Vec::new();
-    for root in roots {
-        collect_sysconfig_paths(&root, 2, &mut candidates);
+    for root in tool_install_roots("ti") {
+        collect_sysconfig_paths(&root, 2, need, &mut candidates);
     }
+    pick_newest_sysconfig(candidates)
+}
+
+/// 同一套 CCS 里可能装了不止一个版本，这时取版本号最大的那个。
+fn pick_newest_sysconfig(mut candidates: Vec<PathBuf>) -> Option<PathBuf> {
     candidates.sort_by_key(|path| {
         version_key(
             path.file_name()
@@ -525,22 +553,52 @@ fn discover_sysconfig(selected: &str, ccs_executable: Option<&Path>) -> Option<P
     candidates.pop()
 }
 
-fn normalize_sysconfig_path(path: &Path) -> Option<PathBuf> {
+/// SysConfig 目录要满足到什么程度才算可用。
+///
+/// 两个功能对它的要求本来就不同，混成一套判据会误伤：CCS 20/21 自带的 SysConfig
+/// （`<CCS 安装根>\sysconfig_x.y.z`）**只有 `sysconfig_cli.bat`，没有
+/// `sysconfig_gui.bat`**——GUI 已经并进 Theia，不再单独提供启动脚本。要求两个都在的话，
+/// 装了 CCS 21 的用户会被告知「未找到 SysConfig」，转出来的 Keil 工程也拿不到
+/// 构建前自动重新生成配置的那一步，而那份 CLI 明明完全够用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SysConfigNeed {
+    /// 工程转换：只需要 CLI，用来在 Keil 构建前重新生成 ti_msp_dl_config.*。
+    Convert,
+    /// 一键配置 Keil Tools 菜单：要往菜单里写 GUI 的启动命令，必须有 GUI。
+    KeilTools,
+}
+
+fn normalize_sysconfig_path(path: &Path, need: SysConfigNeed) -> Option<PathBuf> {
     let root = if path.is_file()
         && path
             .file_name()
             .and_then(|value| value.to_str())
-            .is_some_and(|value| value.eq_ignore_ascii_case("sysconfig_gui.bat"))
-    {
+            .is_some_and(|value| {
+                value.eq_ignore_ascii_case("sysconfig_gui.bat")
+                    || value.eq_ignore_ascii_case("sysconfig_cli.bat")
+            }) {
         path.parent()?
     } else {
         path
     };
-    (sysconfig_gui_executable(root).is_file() && root.join("sysconfig_cli.bat").is_file())
-        .then(|| root.to_path_buf())
+    // CLI 是两种用途的共同底线：没有它连转换都做不了。
+    if !root.join("sysconfig_cli.bat").is_file() {
+        return None;
+    }
+    match need {
+        SysConfigNeed::Convert => Some(root.to_path_buf()),
+        SysConfigNeed::KeilTools => sysconfig_gui_executable(root)
+            .is_file()
+            .then(|| root.to_path_buf()),
+    }
 }
 
-fn collect_sysconfig_paths(root: &Path, depth: usize, candidates: &mut Vec<PathBuf>) {
+fn collect_sysconfig_paths(
+    root: &Path,
+    depth: usize,
+    need: SysConfigNeed,
+    candidates: &mut Vec<PathBuf>,
+) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
@@ -553,12 +611,11 @@ fn collect_sysconfig_paths(root: &Path, depth: usize, candidates: &mut Vec<PathB
             .file_name()
             .and_then(|value| value.to_str())
             .is_some_and(|value| value.starts_with("sysconfig_"))
-            && sysconfig_gui_executable(&path).is_file()
-            && path.join("sysconfig_cli.bat").is_file()
+            && normalize_sysconfig_path(&path, need).is_some()
         {
             candidates.push(path);
         } else if depth > 0 {
-            collect_sysconfig_paths(&path, depth - 1, candidates);
+            collect_sysconfig_paths(&path, depth - 1, need, candidates);
         }
     }
 }
@@ -709,6 +766,11 @@ fn path_text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
+/// 转换时用的命令行入口。CCS 20/21 自带的 SysConfig 只提供这一个。
+fn sysconfig_cli_executable(root: &Path) -> PathBuf {
+    root.join("sysconfig_cli.bat")
+}
+
 fn sysconfig_gui_executable(root: &Path) -> PathBuf {
     root.join("sysconfig_gui.bat")
 }
@@ -720,8 +782,9 @@ pub fn configure_keil_sysconfig(
     let sdk = Path::new(&request.sdk_path);
     let sdk_version = validate_sdk(sdk)?;
     locate_uv4(Path::new(&request.keil_path), request.search_depth)?;
-    let sysconfig = normalize_sysconfig_path(Path::new(&request.sysconfig_path))
-        .ok_or("SysConfig 路径无效：未找到 sysconfig_gui.bat 或 sysconfig_cli.bat")?;
+    let sysconfig =
+        normalize_sysconfig_path(Path::new(&request.sysconfig_path), SysConfigNeed::KeilTools)
+            .ok_or("SysConfig 路径无效：未找到 sysconfig_gui.bat 或 sysconfig_cli.bat")?;
     let executable = sysconfig_gui_executable(&sysconfig);
     let command = format!("\"{}\"", executable.display());
     let working_directory = path_text(sdk);
@@ -4706,6 +4769,108 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
             None
         );
         assert_eq!(fs::read_to_string(&done).unwrap(), already);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// CCS 20/21 自带的 SysConfig 只有 `sysconfig_cli.bat`，GUI 已经并进 Theia、
+    /// 不再单独提供启动脚本。转换只需要 CLI，一键配置 Keil Tools 才需要 GUI——
+    /// 用同一套「两个都得有」的判据，装了 CCS 21 的用户会被告知「未找到 SysConfig」，
+    /// 转出来的 Keil 工程也拿不到构建前自动重新生成配置那一步。
+    #[test]
+    fn accepts_a_cli_only_sysconfig_for_conversion_but_not_for_the_keil_tools_menu() {
+        let root = temp_dir("sysconfig-need");
+
+        // CCS 21 的形态：只有 CLI。
+        let cli_only = root.join("sysconfig_1.28.0");
+        fs::create_dir_all(&cli_only).unwrap();
+        fs::write(cli_only.join("sysconfig_cli.bat"), "@echo off").unwrap();
+        assert_eq!(
+            normalize_sysconfig_path(&cli_only, SysConfigNeed::Convert),
+            Some(cli_only.clone()),
+            "转换只需要 CLI"
+        );
+        assert_eq!(
+            normalize_sysconfig_path(&cli_only, SysConfigNeed::KeilTools),
+            None,
+            "写 Keil Tools 菜单必须有 GUI"
+        );
+
+        // 独立安装的完整 SysConfig：两个都有，两种用途都成立。
+        let full = root.join("sysconfig_1.26.2");
+        fs::create_dir_all(&full).unwrap();
+        fs::write(full.join("sysconfig_cli.bat"), "@echo off").unwrap();
+        fs::write(full.join("sysconfig_gui.bat"), "@echo off").unwrap();
+        assert_eq!(
+            normalize_sysconfig_path(&full, SysConfigNeed::Convert),
+            Some(full.clone())
+        );
+        assert_eq!(
+            normalize_sysconfig_path(&full, SysConfigNeed::KeilTools),
+            Some(full.clone())
+        );
+
+        // 连 CLI 都没有的目录，两种用途都不认。
+        let empty = root.join("sysconfig_0.0.0");
+        fs::create_dir_all(&empty).unwrap();
+        assert_eq!(
+            normalize_sysconfig_path(&empty, SysConfigNeed::Convert),
+            None
+        );
+        assert_eq!(
+            normalize_sysconfig_path(&empty, SysConfigNeed::KeilTools),
+            None
+        );
+
+        // 直接指到某个 .bat 文件也要能归一化到它所在目录。
+        assert_eq!(
+            normalize_sysconfig_path(&full.join("sysconfig_gui.bat"), SysConfigNeed::KeilTools),
+            Some(full.clone())
+        );
+        assert_eq!(
+            normalize_sysconfig_path(&cli_only.join("sysconfig_cli.bat"), SysConfigNeed::Convert),
+            Some(cli_only)
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 装了两代 CCS 的机器上，SysConfig 必须挑当前这套 CCS 自带的那一份。
+    ///
+    /// 原先把所有根的候选混在一起按版本号取最大：指定 CCS 12.8.1 却会拿到 CCS 21
+    /// 的 SysConfig。而 README 明确说过版本要和原工程一致，否则生成文件、外设配置
+    /// 或构建结果都可能对不上（真机上装了 12.8.1 和 21.0.0，实测踩到）。
+    #[test]
+    fn prefers_the_sysconfig_bundled_with_the_selected_ccs() {
+        let root = temp_dir("sysconfig-per-ccs");
+
+        // 两套 CCS，各自带一份版本不同的 SysConfig。
+        for (ccs, version) in [
+            ("ccs1281", "sysconfig_1.21.0"),
+            ("ccs2100", "sysconfig_1.28.0"),
+        ] {
+            let bundled = root.join(ccs).join("ccs/utils").join(version);
+            fs::create_dir_all(&bundled).unwrap();
+            fs::write(bundled.join("sysconfig_cli.bat"), "@echo off").unwrap();
+            let eclipse = root.join(ccs).join("ccs/eclipse");
+            fs::create_dir_all(&eclipse).unwrap();
+        }
+
+        let old_exe = root.join("ccs1281/ccs/eclipse/eclipsec.exe");
+        fs::write(&old_exe, "").unwrap();
+        let found = discover_sysconfig("", Some(&old_exe), SysConfigNeed::Convert).unwrap();
+        assert!(
+            found.ends_with("sysconfig_1.21.0"),
+            "选了 CCS 12.8.1 却拿到 {found:?}"
+        );
+
+        let new_exe = root.join("ccs2100/ccs/eclipse/ccs-serverc.exe");
+        fs::write(&new_exe, "").unwrap();
+        let found = discover_sysconfig("", Some(&new_exe), SysConfigNeed::Convert).unwrap();
+        assert!(
+            found.ends_with("sysconfig_1.28.0"),
+            "选了 CCS 21.0.0 却拿到 {found:?}"
+        );
 
         fs::remove_dir_all(root).unwrap();
     }
