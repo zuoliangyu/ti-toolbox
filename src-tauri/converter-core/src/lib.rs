@@ -879,6 +879,31 @@ fn write_keil_tool_slot(
     arguments: &str,
     title: &str,
 ) -> Result<(), String> {
+    write_keil_tool_slot_with(
+        |name, kind, value| add_registry_value(key, name, kind, value),
+        |name| delete_registry_value(key, name),
+        slot,
+        working_directory,
+        command,
+        arguments,
+        title,
+    )
+}
+
+/// [`write_keil_tool_slot`] 的可测形态：把两个注册表操作作为参数注入。
+///
+/// 这是全仓唯一会改用户机器持久状态的写路径，而它的回滚语义（写一半失败要把整个
+/// 槽位删干净）恰恰最需要测试。直接 `Command::new("reg")` 没有可替换的缝，测试就只能
+/// 去真的动用户注册表——所以把缝留在这里。
+fn write_keil_tool_slot_with(
+    mut add: impl FnMut(&str, &str, &str) -> Result<(), String>,
+    mut remove: impl FnMut(&str) -> Result<(), String>,
+    slot: u8,
+    working_directory: &str,
+    command: &str,
+    arguments: &str,
+    title: &str,
+) -> Result<(), String> {
     let values = [
         (format!("Mfg{slot}"), "REG_DWORD", "2304"),
         (format!("Mid{slot}"), "REG_SZ", working_directory),
@@ -886,15 +911,21 @@ fn write_keil_tool_slot(
         (format!("Mag{slot}"), "REG_SZ", arguments),
         (format!("Mtx{slot}"), "REG_SZ", title),
     ];
-    let mut written: Vec<&str> = Vec::new();
     for (name, kind, value) in &values {
-        let Err(error) = add_registry_value(key, name, kind, value) else {
-            written.push(name);
+        let Err(error) = add(name, kind, value) else {
             continue;
         };
-        let rolled_back = written
-            .iter()
-            .all(|name| delete_registry_value(key, name).is_ok());
+        // 回滚要删的是这个槽位的**全部** 5 个值，不是本次刚写进去的那几个：
+        // choose_keil_tool_slot 可能返回一个上次已经配过的槽位（own_slot），那里本来
+        // 就有整套旧值，只删本次写的会留下 Mag/Mtx——Keil Tools 菜单里就多出一条
+        // 「有标题、没命令」的坏项，而且下次还会被按 Mtx 前缀重新认领。
+        //
+        // 另外必须用 fold 而不是 all：all 遇到第一个 false 就短路，剩下的值再没人删。
+        // 值本来就不存在导致的删除失败要当成成功，否则一次干净的回滚会被报成失败。
+        let rolled_back = values.iter().fold(true, |ok, (name, _, _)| {
+            let removed = remove(name).is_ok();
+            ok && removed
+        });
         return Err(if rolled_back {
             error
         } else {
@@ -923,11 +954,32 @@ fn delete_registry_value(key: &str, name: &str) -> Result<(), String> {
         .args(["delete", key, "/v", name, "/f"])
         .output()
         .map_err(|error| format!("无法清理 Keil Tools 配置：{error}"))?;
-    output
-        .status
-        .success()
-        .then_some(())
-        .ok_or_else(|| format!("清理 Keil Tools 配置项 {name} 失败"))
+    if output.status.success() {
+        return Ok(());
+    }
+    // `reg delete` 删一个本来就不存在的值同样退出码 1（实测：值缺失、键缺失都是如此）。
+    // 回滚时大部分值本来就没写成功，把这种情况当失败的话，一次干净的回滚会被报成
+    // 「未能清理已写入的部分」，反过来吓用户去手动删一条并不存在的菜单项。
+    //
+    // 判据不能去匹配 reg.exe 的错误文案——它随系统语言变，猜错了就是静默的错误分支。
+    // 直接查值还在不在，语言无关。
+    if !registry_value_exists(key, name) {
+        return Ok(());
+    }
+    Err(format!(
+        "清理 Keil Tools 配置项 {name} 失败：{}",
+        decode_console_bytes(&output.stderr).trim()
+    ))
+}
+
+/// 查某个注册表值是否存在。查不动（reg.exe 起不来）时保守地当成「存在」，
+/// 让调用方按失败处理，而不是把一次真正的清理失败当成功糊弄过去。
+fn registry_value_exists(key: &str, name: &str) -> bool {
+    Command::new("reg")
+        .args(["query", key, "/v", name])
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(true)
 }
 
 /// 用户点了取消之后各层统一返回这个错误。前端靠它把「取消」和真正的失败区分开，
@@ -4286,6 +4338,123 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
         assert!(header.contains("__ARMCC_VERSION"), "{header}");
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 全仓唯一改用户机器持久状态的写路径，回滚语义必须钉死。
+    ///
+    /// 回归两点：(1) 原先 `written.iter().all(...)` 只删本次刚写进去的值，而
+    /// choose_keil_tool_slot 会复用上次配过的槽位（own_slot），那里本来就有整套旧值——
+    /// 只删一部分会在 Keil Tools 菜单里留下「有标题、没命令」的坏项，下次还会被按
+    /// Mtx 前缀重新认领；(2) `all` 遇到第一个 false 就短路，剩下的值再没人删。
+    #[test]
+    fn rolls_back_the_whole_slot_when_a_registry_write_fails() {
+        use std::cell::RefCell;
+
+        let written = RefCell::new(Vec::<String>::new());
+        let removed = RefCell::new(Vec::<String>::new());
+        // 第三个值（Mex7）写失败。
+        let result = write_keil_tool_slot_with(
+            |name, _kind, _value| {
+                if name == "Mex7" {
+                    return Err("写入 Keil Tools 配置项 Mex7 失败".into());
+                }
+                written.borrow_mut().push(name.to_string());
+                Ok(())
+            },
+            |name| {
+                removed.borrow_mut().push(name.to_string());
+                Ok(())
+            },
+            7,
+            "C:\\sdk",
+            "cmd",
+            "args",
+            "TI工具箱 SysConfig",
+        );
+
+        assert_eq!(result.unwrap_err(), "写入 Keil Tools 配置项 Mex7 失败");
+        assert_eq!(written.borrow().as_slice(), ["Mfg7", "Mid7"]);
+        // 删的是整个槽位的 5 个值，不是只删刚写的那 2 个。
+        assert_eq!(
+            removed.borrow().as_slice(),
+            ["Mfg7", "Mid7", "Mex7", "Mag7", "Mtx7"]
+        );
+    }
+
+    /// 清理本身失败时，要在错误里明确告诉用户去手动删哪一项；
+    /// 而且第一个删除失败之后，剩下的值仍然要继续尝试删（原先 all 会短路）。
+    #[test]
+    fn keeps_deleting_and_reports_the_slot_when_rollback_itself_fails() {
+        use std::cell::RefCell;
+
+        let removed = RefCell::new(Vec::<String>::new());
+        let result = write_keil_tool_slot_with(
+            |name, _kind, _value| {
+                if name == "Mtx4" {
+                    return Err("写入失败".into());
+                }
+                Ok(())
+            },
+            |name| {
+                removed.borrow_mut().push(name.to_string());
+                // 第一个就删不掉，后面的仍然必须被尝试。
+                if name == "Mfg4" {
+                    return Err("清理失败".into());
+                }
+                Ok(())
+            },
+            4,
+            "",
+            "",
+            "",
+            "",
+        );
+
+        let error = result.unwrap_err();
+        assert!(error.contains("未能清理已写入的部分"), "{error}");
+        assert!(error.contains("第 4 项"), "{error}");
+        assert_eq!(
+            removed.borrow().as_slice(),
+            ["Mfg4", "Mid4", "Mex4", "Mag4", "Mtx4"],
+            "第一个删除失败后短路了，剩下的值没人清理"
+        );
+    }
+
+    /// 全部写成功时不该有任何删除动作，5 个值也要按 Keil 期望的名字和类型写全。
+    #[test]
+    fn writes_all_five_slot_values_and_never_rolls_back_on_success() {
+        use std::cell::RefCell;
+
+        let written = RefCell::new(Vec::<(String, String, String)>::new());
+        let removed = RefCell::new(0usize);
+        write_keil_tool_slot_with(
+            |name, kind, value| {
+                written
+                    .borrow_mut()
+                    .push((name.into(), kind.into(), value.into()));
+                Ok(())
+            },
+            |_name| {
+                *removed.borrow_mut() += 1;
+                Ok(())
+            },
+            2,
+            "D:\\ti\\sdk",
+            "\"D:\\ti\\sysconfig_gui.bat\"",
+            "--compiler keil",
+            "TI工具箱 SysConfig - SDK 2.10.00.04",
+        )
+        .unwrap();
+
+        let written = written.borrow();
+        let names: Vec<&str> = written.iter().map(|(name, _, _)| name.as_str()).collect();
+        assert_eq!(names, ["Mfg2", "Mid2", "Mex2", "Mag2", "Mtx2"]);
+        // Mfg 是 Keil 用来标识工具类型的 DWORD，其余四个是字符串。
+        assert_eq!(written[0].1, "REG_DWORD");
+        assert_eq!(written[0].2, "2304");
+        assert!(written[1..].iter().all(|(_, kind, _)| kind == "REG_SZ"));
+        assert_eq!(written[2].2, "\"D:\\ti\\sysconfig_gui.bat\"");
+        assert_eq!(*removed.borrow(), 0, "成功路径不该有任何删除动作");
     }
 
     /// 单 Target 工程不该冒出多 Target 的警告。
