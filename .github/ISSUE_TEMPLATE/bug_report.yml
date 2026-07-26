@@ -1,0 +1,84 @@
+name: 报告问题
+description: 转换失败、构建验证异常、界面出错等
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。请尽量把下面的信息填全——转换类问题几乎都和具体的 SDK、Pack、IDE 版本组合有关，缺了版本号往往复现不出来。
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 出了什么问题
+      description: 你做了什么操作，期望是什么结果，实际是什么结果。
+      placeholder: |
+        选了一个 MSPM0G3507 的 CCS 工程，点严格构建验证，进度条卡在……
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      value: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+
+  - type: input
+    id: app-version
+    attributes:
+      label: TI工具箱 版本
+      description: 侧边栏顶部或「关于」里能看到。
+      placeholder: v1.0.2
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install-kind
+    attributes:
+      label: 安装方式
+      options:
+        - 安装版（文件名带 setup）
+        - 便携版（文件名带 portable）
+        - 从源码运行
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: 环境版本
+      description: 相关的都填一下，不涉及的可以留空。
+      value: |
+        - Windows 版本：
+        - MSPM0 SDK：
+        - MSPM0 DFP pack：
+        - CCS：
+        - Keil MDK：
+        - SysConfig：
+        - 芯片型号：
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 构建日志
+      description: |
+        右侧终端面板里的日志，或者结果卡片里「查看完整构建日志」的内容。
+        很长的话贴关键的报错段落就行。会自动按代码块渲染，不用加反引号。
+      render: text
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 确认
+      options:
+        - label: 我已经确认工程在原 IDE 里能正常构建
+          required: false
+        - label: 我已经搜索过现有 issue，没有重复的
+          required: true

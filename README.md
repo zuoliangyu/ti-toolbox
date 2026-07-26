@@ -34,10 +34,15 @@ TI工具箱是一款面向 MSPM0 开发者的 Windows 桌面工具，可在 CCS 
 
 前往 [GitHub Releases](https://github.com/zuoliangyu/ti-toolbox/releases) 下载最新版：
 
-- **安装版**：文件名包含 `setup`，支持应用内自动更新。
-- **便携版**：文件名包含 `portable`，解压后直接运行，升级时需重新下载。
+- **安装版**：文件名包含 `setup`，支持应用内自动更新，安装时会自动准备所需的 WebView2 Runtime。
+- **便携版**：文件名包含 `portable`，解压后直接运行。
 
 程序暂未进行代码签名。Windows 首次运行时如果出现 SmartScreen 提示，请先确认安装包来自本仓库。
+
+### 便携版的两点限制
+
+- **需要系统已装 WebView2 Runtime。** Windows 11 和打过近年更新的 Windows 10 一般自带；如果双击后没有任何窗口弹出，多半是缺这个，去[微软官方页面](https://developer.microsoft.com/microsoft-edge/webview2/)装一次 Evergreen Runtime 即可。安装版不存在这个问题。
+- **不能应用内自动更新。** 自动更新下载的是安装包，装不到便携版所在的目录上。便携版检查到新版本时会提示并引导到发布页，需要手动下载新的压缩包替换。
 
 ## 快速开始
 
@@ -104,6 +109,28 @@ RTOS、Bootloader、自定义安全启动、多 Target Keil 工程、复杂 CCS 
 ```
 
 脚本会在首次运行时自动安装 npm 依赖。
+
+### 跑测试
+
+```powershell
+npx tsc --noEmit
+
+cd src-tauri
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+```
+
+另有几个端到端转换测试需要真实的 MSPM0 SDK 和样例工程，标了 `#[ignore]`，默认不跑。本地怎么跑见 [CONTRIBUTING.md](CONTRIBUTING.md) 的「端到端测试」一节。
+
+## 参与开发
+
+- 工程结构、一次转换的完整流程、改代码时必须守住的两条不变量：[docs/architecture.md](docs/architecture.md)
+- 环境准备、提交前的检查、端到端测试怎么跑：[CONTRIBUTING.md](CONTRIBUTING.md)
+
+## 许可
+
+[MIT](LICENSE)
 
 ## 作者与反馈
 

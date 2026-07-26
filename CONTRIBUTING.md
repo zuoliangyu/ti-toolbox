@@ -1,0 +1,85 @@
+# 参与开发
+
+感谢你愿意为 TI工具箱 出力。这份文档说明本地怎么把环境跑起来、提交前要过哪些检查，以及需要真实工具链的那部分测试怎么运行。
+
+工程结构和几条改代码时必须守住的约束，见 [docs/architecture.md](docs/architecture.md)。
+
+## 准备环境
+
+这是一个 Windows-only 的 Tauri 2 应用，只在 Windows 上开发和构建。需要：
+
+- Node.js 20 或更高
+- Rust stable（含 `rustfmt`、`clippy` 组件）
+- [Tauri 2 的 Windows 开发环境](https://v2.tauri.app/start/prerequisites/)（Visual Studio C++ 生成工具、WebView2 Runtime）
+
+想验证转换结果还需要 MSPM0 SDK、MSPM0 CMSIS Pack，以及 CCS 和/或 Keil MDK——具体版本要求见 README 的「环境要求」。只改前端或只改纯逻辑的话，这些不装也能跑起来。
+
+## 日常开发
+
+```powershell
+# 开发模式（首次会自动装 npm 依赖）
+.\dev.ps1
+
+# 打 Windows 安装包
+.\build.ps1
+```
+
+## 提交前的检查
+
+CI 会跑下面这几条，本地先过一遍能省一轮往返：
+
+```powershell
+# 前端类型检查
+npx tsc --noEmit
+
+# Rust：格式、lint、测试
+cd src-tauri
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+```
+
+`clippy` 那条是 `-D warnings`，警告等同报错。工具链跟着 stable 走，新版 rustc 引入新 lint 时这一步可能突然变红——那是提示去修（或就地 `#[allow]` 并写清楚原因），不是放宽门禁。
+
+改版本号时四个地方要一起改，CI 有一个专门的 job 拦这件事：
+
+- `src-tauri/Cargo.toml` 的 `[workspace.package]`
+- `src-tauri/Cargo.lock`（跑一次 `cargo check` 就会同步）
+- `src-tauri/tauri.conf.json`
+- `package.json`
+
+## 端到端测试
+
+`converter-core` 里有几个测试要拿真实的 MSPM0 SDK（约 2 GB）、DFP pack 和样例工程去跑完整转换。这些东西体积太大不适合入库，所以相关测试标了 `#[ignore]`，路径改由环境变量提供。CI 不跑它们。
+
+要在本地跑，先设好这几个环境变量：
+
+| 变量 | 指向 |
+| --- | --- |
+| `TI_TOOLBOX_TEST_SDK` | MSPM0 SDK 根目录，例如 `C:\ti\mspm0_sdk_2_10_00_04` |
+| `TI_TOOLBOX_TEST_PACK` | MSPM0 DFP pack 目录，例如 `D:\Keil_v5\ARM\Packs\TexasInstruments\MSPM0G1X0X_G3X0X_DFP\1.3.1` |
+| `TI_TOOLBOX_TEST_CCS_PROJECT` | 一个可用的 CCS 样例工程目录 |
+| `TI_TOOLBOX_TEST_KEIL_PROJECT` | 一个可用的 Keil 样例工程目录 |
+
+然后：
+
+```powershell
+$env:TI_TOOLBOX_TEST_SDK = "C:\ti\mspm0_sdk_2_10_00_04"
+$env:TI_TOOLBOX_TEST_PACK = "D:\Keil_v5\ARM\Packs\TexasInstruments\MSPM0G1X0X_G3X0X_DFP\1.3.1"
+$env:TI_TOOLBOX_TEST_CCS_PROJECT = "D:\projects\empty_MSPM0G3507_nortos_ticlang"
+$env:TI_TOOLBOX_TEST_KEIL_PROJECT = "D:\projects\empty_MSPM0G3507_keil"
+
+cd src-tauri
+cargo test --workspace --locked -- --ignored
+```
+
+少设一个变量，测试会直接 panic 并告诉你缺哪个，不会静默跳过。
+
+CCS → Keil 的用例需要工程里已经有 `ti_msp_dl_config.c` / `.h`（也就是先在 CCS 里构建过一次），否则转换会按预期停下来报缺生成文件。
+
+## 提代码
+
+- 从 `main` 开分支，按主题分批提交——一个提交只讲一件事，别把重构和行为修改混在一起。
+- 提交信息用中文，第一行说清楚改了什么，正文说清楚**为什么**：这个仓库里的注释和提交信息都以「解释原因」为主，写「把 X 改成了 Y」的信息价值不大，写「原先 X 会在某某情况下出错」才有用。
+- 注释同理。代码本身说得清的事不用注释；注释留给「为什么是这样」和「改动它会踩到什么」。
+- 改了跨语言约定（比如取消消息、IPC 参数名）时，两侧一起改，并在提交信息里点名。见 [docs/architecture.md](docs/architecture.md) 的「不变量」一节。
