@@ -1,7 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
-import { open } from "@tauri-apps/plugin-dialog";
+// window.confirm / window.alert 在 WebView 里是同步阻塞对话框：它们会冻住整个渲染线程，
+// 期间 build-log 事件排不上队、界面也不重绘，而且样式是浏览器默认的、和应用外观不搭。
+// 换成 plugin-dialog 的原生对话框，异步、非阻塞，长得也像 Windows 应用该有的样子。
+import { open, confirm as askUser, message as tellUser } from "@tauri-apps/plugin-dialog";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check } from "@tauri-apps/plugin-updater";
 import "./styles.css";
@@ -326,6 +329,8 @@ const workspaceResizer = element<HTMLElement>("workspace-resizer");
 /// 与 converter-core 的 `BUILD_CANCELLED` 必须逐字相同：靠它把「用户主动取消」
 /// 和真正的构建失败区分开，改这里就要同步改 converter-core/src/lib.rs。
 const BUILD_CANCELLED = "构建已被用户取消";
+/// 便携版更新时引导用户去的地址。必须在 open_external_link 的白名单里，见 src-tauri/src/lib.rs。
+const RELEASES_LATEST_URL = "https://github.com/zuoliangyu/ti-toolbox/releases/latest";
 
 let environment: EnvironmentDiscovery | null = null;
 let setupEnvironment: KeilEnvironmentDiscovery | null = null;
@@ -597,7 +602,21 @@ async function checkForUpdates(manual = false): Promise<void> {
       return;
     }
     const notes = (update.body?.trim() || "本版本未提供更新说明。").replace(/^###\s+/gm, "");
-    if (!window.confirm(`发现新版本 ${update.version}\n\n更新内容：\n${notes}\n\n是否立即下载并安装？`)) return;
+    // 便携版没有安装器，updater 拉下来的是 NSIS 安装包，装不到当前目录上；原先照样往下走，
+    // 结果是下载完在替换文件这一步失败，用户既没更新成，也不知道该去哪儿拿新版。
+    if (await isPortableInstall()) {
+      const openPage = await askUser(
+        `发现新版本 ${update.version}\n\n更新内容：\n${notes}\n\n当前是便携版，无法自动更新。是否打开发布页下载新版压缩包？`,
+        { title: "发现新版本", kind: "info", okLabel: "打开下载页", cancelLabel: "以后再说" },
+      );
+      if (openPage) await openExternalLink(RELEASES_LATEST_URL);
+      return;
+    }
+    const install = await askUser(
+      `发现新版本 ${update.version}\n\n更新内容：\n${notes}\n\n是否立即下载并安装？`,
+      { title: "发现新版本", kind: "info", okLabel: "立即更新", cancelLabel: "以后再说" },
+    );
+    if (!install) return;
     installing = true;
     setBusy(true, `正在更新到 ${update.version}`, "下载完成后应用将自动重启…");
     await update.downloadAndInstall();
@@ -613,11 +632,22 @@ async function checkForUpdates(manual = false): Promise<void> {
   }
 }
 
+/// 便携版（zip 解压出来的）目录里只有 exe，没有 NSIS 写下的 uninstall.exe。
+/// 判断失败时按「已安装」处理，也就是保持原来的自动更新行为。
+async function isPortableInstall(): Promise<boolean> {
+  try {
+    return await invoke<boolean>("is_portable_install");
+  } catch (error) {
+    console.warn("无法判断安装方式", error);
+    return false;
+  }
+}
+
 async function openExternalLink(url: string): Promise<void> {
   try {
     await invoke("open_external_link", { url });
   } catch (error) {
-    window.alert(errorMessage(error));
+    await tellUser(errorMessage(error), { title: "无法打开链接", kind: "error" });
   }
 }
 
@@ -784,7 +814,7 @@ function renderKeilEnvironment(found: KeilEnvironmentDiscovery): void {
 async function configureKeilSysconfig(): Promise<void> {
   if (!setupEnvironment?.sdkPath || !setupEnvironment.keilPath || !setupEnvironment.sysconfigPath) return;
   const message = `将备份并更新以下 SDK 配置：\n${setupEnvironment.sdkPath}\\tools\\keil\\syscfg.bat\n${setupEnvironment.sdkPath}\\tools\\keil\\MSPM0_SDK_syscfg_menu_import.cfg\n\n同时写入当前用户的 Keil Tools 菜单。是否继续？`;
-  if (!window.confirm(message)) return;
+  if (!(await askUser(message, { title: "确认配置 Keil TI 环境", kind: "warning", okLabel: "继续配置", cancelLabel: "取消" }))) return;
   setBusy(true, "正在配置 Keil SysConfig", "备份 SDK 配置并更新 Keil Tools 菜单…");
   try {
     const result = await invoke<KeilSysConfigResult>("configure_keil_sysconfig", {
@@ -861,7 +891,18 @@ async function inspectProject(): Promise<void> {
 async function validateSourceProject(): Promise<void> {
   if (!inspection || !sourceToolAvailable()) return;
   const ccsInPlace = ccsBuildMode.value === "in-place";
-  if (inspection.kind === "ccs" && ccsInPlace && !window.confirm("原工程直接构建会执行 CCS Clean + Full Build，并更新源工程的 Debug、SysConfig 等构建产物。是否继续？")) return;
+  if (
+    inspection.kind === "ccs" &&
+    ccsInPlace &&
+    !(await askUser("原工程直接构建会执行 CCS Clean + Full Build，并更新源工程的 Debug、SysConfig 等构建产物。是否继续？", {
+      title: "确认在原工程上构建",
+      kind: "warning",
+      okLabel: "继续构建",
+      cancelLabel: "取消",
+    }))
+  ) {
+    return;
+  }
   // 上一轮验证留下的临时副本要先删掉：下面会用新的 cleanupPath 覆盖 sourceCleanupPath，
   // 旧路径一旦被覆盖就再没人认领它了，连着验证几次就在 %TEMP% 里堆一串工程副本。
   await discardSourceValidation();
@@ -907,7 +948,18 @@ async function convertProject(): Promise<void> {
     showStatus("转换前必须通过 CCS 严格构建验证", "普通编译可能不会报告未使用 section 中的 Error；请先执行严格构建验证。", true);
     return;
   }
-  if (inspection.kind === "keil" && sourceValidatedPath !== projectInput.value && !window.confirm("源工程尚未通过真实工具链构建验证，转换结果可能保留原工程中的编译或链接错误。是否仍要继续转换？")) return;
+  if (
+    inspection.kind === "keil" &&
+    sourceValidatedPath !== projectInput.value &&
+    !(await askUser("源工程尚未通过真实工具链构建验证，转换结果可能保留原工程中的编译或链接错误。是否仍要继续转换？", {
+      title: "源工程未经验证",
+      kind: "warning",
+      okLabel: "仍要转换",
+      cancelLabel: "取消",
+    }))
+  ) {
+    return;
+  }
   setBusy(true, `正在生成 ${kindLabel(inspection.targetKind)} 工程`, "复制源码并生成目标工程配置…");
   try {
     const report = await invoke<ConversionReport>("convert_project", {
