@@ -1199,9 +1199,62 @@ fn registry_value_exists(key: &str, name: &str) -> bool {
         .unwrap_or(true)
 }
 
-/// 用户点了取消之后各层统一返回这个错误。前端靠它把「取消」和真正的失败区分开，
+/// 用户点了取消之后传给前端的错误文案。前端靠它把「取消」和真正的失败区分开，
 /// 所以两边必须是同一个字符串——改这里就要同步改 `src/main.ts`。
+///
+/// crate 内部**不要**再直接用这个常量比较，用 [`BuildError::Cancelled`]：
+/// 字符串相等是个太容易被破坏的约定，谁在中间多套一层
+/// `.map_err(|e| format!("...：{e}"))`，取消就会被渲染成红色的构建失败，
+/// 而 cargo test 全绿——这类错误只有真的按一次取消按钮才发现得了。
 pub const BUILD_CANCELLED: &str = "构建已被用户取消";
+
+/// 构建链路内部用的错误类型。
+///
+/// 把「用户主动取消」和「真的失败了」分成两个变体，[`BuildError::prefixed`] 在类型上
+/// 就只对 `Failed` 生效——取消**加不上**前缀，不需要每个调用点都记得特判。
+/// 对外仍然映射回 `String`，IPC 契约和 `tests/public_api.rs` 都不受影响。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BuildError {
+    Cancelled,
+    Failed(String),
+}
+
+impl BuildError {
+    /// 给错误加上「哪一步失败了」的前缀。取消是用户的主动选择、不是某一步挂了，
+    /// 所以这里对它是空操作——这正是从字符串升成类型换来的性质。
+    fn prefixed(self, prefix: &str) -> Self {
+        match self {
+            Self::Cancelled => Self::Cancelled,
+            Self::Failed(message) => Self::Failed(format!("{prefix}：{message}")),
+        }
+    }
+
+    /// 出 crate 时映射回前端约定的字符串。
+    fn into_message(self) -> String {
+        match self {
+            Self::Cancelled => BUILD_CANCELLED.to_string(),
+            Self::Failed(message) => message,
+        }
+    }
+}
+
+impl From<String> for BuildError {
+    fn from(message: String) -> Self {
+        // 从下层 `Result<_, String>` 接上来时，仍然认一次那个约定字符串：
+        // 底层还有若干函数（如 locate_tool、inspect_project）返回纯 String。
+        if message == BUILD_CANCELLED {
+            Self::Cancelled
+        } else {
+            Self::Failed(message)
+        }
+    }
+}
+
+impl From<&str> for BuildError {
+    fn from(message: &str) -> Self {
+        Self::from(message.to_string())
+    }
+}
 
 /// 构建过程要往外传的两件事：日志，以及「用户是不是点了取消」。
 ///
@@ -1477,16 +1530,11 @@ fn run_ccs(
         .arg("-ccs.defaultImportDestination")
         .arg(workspace)
         .args(arguments);
-    run_streaming_command(&mut command, context).map_err(|error| prefixed("CCS 调用失败", error))
-}
-
-/// 给子进程错误加上「哪一步失败了」的前缀，但取消例外：前端靠这条消息原样相等
-/// 来区分「用户主动取消」和「真的构建挂了」，套一层前缀就对不上了。
-fn prefixed(prefix: &str, error: String) -> String {
-    if error == BUILD_CANCELLED {
-        return error;
-    }
-    format!("{prefix}：{error}")
+    run_streaming_command(&mut command, context).map_err(|error| {
+        BuildError::from(error)
+            .prefixed("CCS 调用失败")
+            .into_message()
+    })
 }
 
 fn ccs_application(server: &Path, application: &str) -> String {
@@ -1525,8 +1573,11 @@ fn run_strict_ccs_link(
         .arg(&target)
         .args(["-r", "-O"])
         .current_dir(build_dir);
-    let output = run_streaming_command(&mut command, context)
-        .map_err(|error| prefixed("CCS 严格链接失败", error));
+    let output = run_streaming_command(&mut command, context).map_err(|error| {
+        BuildError::from(error)
+            .prefixed("CCS 严格链接失败")
+            .into_message()
+    });
     let _ = fs::remove_file(&strict_makefile);
     for artifact in artifacts {
         let _ = fs::remove_file(build_dir.join(artifact));
@@ -5703,15 +5754,31 @@ Build Time Elapsed: 00:00:01"#
     /// 前端靠「错误信息等于 BUILD_CANCELLED」把取消和真正的构建失败区分开，
     /// 而取消可能发生在任何一层。中间层给错误加前缀时必须放过这一条，
     /// 否则用户点了取消，界面上弹出来的是一句「CCS 调用失败」。
+    ///
+    /// 这个性质现在由类型保证：`prefixed` 对 `Cancelled` 是空操作，
+    /// 不再依赖每个调用点都记得写那句 `if error == BUILD_CANCELLED`。
     #[test]
     fn keeps_the_cancellation_message_intact_through_the_layers() {
+        // 取消加不上前缀，加几层都一样。
         assert_eq!(
-            prefixed("CCS 调用失败", BUILD_CANCELLED.into()),
+            BuildError::Cancelled
+                .prefixed("CCS 调用失败")
+                .prefixed("构建验证失败")
+                .into_message(),
             BUILD_CANCELLED
         );
+        // 真正的失败该加还是要加。
         assert_eq!(
-            prefixed("CCS 严格链接失败", "拒绝访问".into()),
+            BuildError::from("拒绝访问".to_string())
+                .prefixed("CCS 严格链接失败")
+                .into_message(),
             "CCS 严格链接失败：拒绝访问"
+        );
+        // 从下层的 Result<_, String> 接上来时，那个约定字符串仍要被认成取消——
+        // 底层还有若干函数（locate_tool、inspect_project 等）返回纯 String。
+        assert_eq!(
+            BuildError::from(BUILD_CANCELLED.to_string()),
+            BuildError::Cancelled
         );
 
         let cancelled = || true;
