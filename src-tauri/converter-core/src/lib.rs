@@ -681,10 +681,15 @@ fn collect_sysconfig_paths(
         return;
     };
     for entry in entries.filter_map(Result::ok) {
-        let path = entry.path();
-        if !path.is_dir() {
+        // 这里原先用的是 path.is_dir()——行为恰好是对的（会跟进 junction），
+        // 但和其余遍历器的写法不一致。统一走 should_descend，语义不变。
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !should_descend(&entry, &file_type) {
             continue;
         }
+        let path = entry.path();
         if path
             .file_name()
             .and_then(|value| value.to_str())
@@ -1841,6 +1846,21 @@ fn locate_tool(
     })
 }
 
+/// 这个目录项该不该往下递归。
+///
+/// **不要**直接用 `entry.file_type().is_dir()`：Windows 上 junction 和目录 symlink 的
+/// file_type 既不是 file 也不是 dir，那样判会把「装在链接后面的那半棵树」整个漏掉。
+/// 本机实测：一个指向真实目录的 junction，`file_type().is_dir()` 是 false、
+/// `path.is_dir()` 是 true、`is_symlink()` 是 true。
+///
+/// 嵌入式工程里用 junction 把共享驱动源码挂进工程树是常见做法，漏掉它们会让转换
+/// 悄悄少一批 .c，转出的工程链接报未定义符号，而转换本身报「成功」。
+///
+/// 链接才额外 stat 一次目标，普通目录仍然只用枚举时就拿到的 file_type，不多付 syscall。
+fn should_descend(entry: &fs::DirEntry, file_type: &fs::FileType) -> bool {
+    file_type.is_dir() || (file_type.is_symlink() && entry.path().is_dir())
+}
+
 fn find_tool_bounded(
     root: &Path,
     file_names: &[&str],
@@ -1883,15 +1903,8 @@ fn find_tool_bounded(
                 {
                     return Ok(Some(entry.path()));
                 }
-                if level < depth {
-                    // Windows 上 junction 和目录 symlink 的 file_type 既不是 file 也不是 dir，
-                    // 只按 is_dir() 判会把「装在链接后面的那半棵树」整个漏掉——把 CCS 安装到
-                    // D 盘再从 C:\ti 建 junction 是常见做法。链接才额外 stat 一次目标，
-                    // 普通目录仍然只用枚举时就已经拿到的 file_type，不多付 syscall。
-                    let path = entry.path();
-                    if file_type.is_dir() || (file_type.is_symlink() && path.is_dir()) {
-                        next.push(path);
-                    }
+                if level < depth && should_descend(&entry, &file_type) {
+                    next.push(entry.path());
                 }
             }
         }
@@ -1928,7 +1941,10 @@ fn find_ccs_build_dir(root: &Path, depth: usize) -> Option<PathBuf> {
             return;
         };
         for entry in entries.filter_map(Result::ok) {
-            if entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
+            if entry
+                .file_type()
+                .is_ok_and(|file_type| should_descend(&entry, &file_type))
+            {
                 visit(&entry.path(), depth - 1, best);
             }
         }
@@ -2507,7 +2523,7 @@ fn find_named_file(
         {
             return Ok(Some(entry.path()));
         }
-        if remaining_depth > 0 && file_type.is_dir() {
+        if remaining_depth > 0 && should_descend(&entry, &file_type) {
             if let Some(path) = find_named_file(&entry.path(), name, remaining_depth - 1)? {
                 return Ok(Some(path));
             }
@@ -3297,7 +3313,7 @@ fn collect_keil_headers(root: &Path, existing: &[ProjectFile]) -> Result<Vec<Pro
             let Ok(file_type) = entry.file_type() else {
                 continue;
             };
-            if file_type.is_dir() {
+            if should_descend(&entry, &file_type) {
                 if !SKIPPED.contains(&entry.file_name().to_string_lossy().as_ref()) {
                     visit(root, &path, taken, found)?;
                 }
@@ -3536,7 +3552,7 @@ fn collect_local_sources(
             .unwrap_or(&entry.path())
             .to_string_lossy()
             .replace('\\', "/");
-        if file_type.is_dir() {
+        if should_descend(&entry, &file_type) {
             if !SKIPPED.contains(&entry.file_name().to_string_lossy().as_ref()) {
                 collect_local_sources(root, &entry.path(), excluded_sources, files)?;
             }
@@ -3795,7 +3811,7 @@ fn find_first_file(root: &Path, extension: &str) -> Result<Option<PathBuf>, Stri
     for entry in fs::read_dir(root).map_err(|error| error.to_string())? {
         let entry = entry.map_err(|error| error.to_string())?;
         let file_type = entry.file_type().map_err(|error| error.to_string())?;
-        if file_type.is_dir() {
+        if should_descend(&entry, &file_type) {
             if let Some(path) = find_first_file(&entry.path(), extension)? {
                 return Ok(Some(path));
             }
@@ -3891,7 +3907,7 @@ fn find_project_file(
         {
             return Ok(Some(entry.path()));
         }
-        if remaining_depth > 0 && file_type.is_dir() {
+        if remaining_depth > 0 && should_descend(&entry, &file_type) {
             if let Some(path) = find_project_file(&entry.path(), extension, remaining_depth - 1)? {
                 return Ok(Some(path));
             }
@@ -5106,6 +5122,70 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
         paths.sort_unstable();
         paths.dedup();
         assert_eq!(before, paths.len(), "回传了重复的安装：{installations:?}");
+    }
+
+    /// 工程树里挂 junction 指向共享驱动源码，在嵌入式项目里很常见。
+    ///
+    /// Windows 上 junction 的 `file_type()` 既不是 file 也不是 dir——本机实测
+    /// `file_type().is_dir()` 是 false、`path.is_dir()` 是 true、`is_symlink()` 是 true。
+    /// 原先七个目录遍历里有六个只判 `file_type().is_dir()`，会把链接后面那半棵树
+    /// **整个跳过**：转换悄悄少一批 .c，转出的工程链接报未定义符号，而转换本身报
+    /// 「成功」。现在统一走 should_descend。
+    #[test]
+    #[cfg(windows)]
+    fn walks_into_junctions_so_shared_sources_are_not_silently_dropped() {
+        let root = TempDir::new("junction-walk");
+        let real = root.join("shared");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join("driver.c"), "int driver(void){return 0;}").unwrap();
+        fs::write(real.join("driver.h"), "#pragma once\n").unwrap();
+
+        let project = root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("main.c"), "int main(void){return 0;}").unwrap();
+
+        // 用 mklink /J 建 junction；建不了（权限/文件系统不支持）就跳过，
+        // 不能让这条测试在别人机器上莫名其妙地红。
+        let link = project.join("vendor");
+        let created = console_command(system32("cmd.exe"))
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if !created {
+            return;
+        }
+
+        // 前提：这个 junction 确实会让 file_type().is_dir() 说谎。
+        let entry = fs::read_dir(&project)
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|entry| entry.file_name() == "vendor")
+            .expect("junction 没建出来");
+        let file_type = entry.file_type().unwrap();
+        assert!(!file_type.is_dir(), "junction 的 file_type 不该是 dir");
+        assert!(
+            should_descend(&entry, &file_type),
+            "should_descend 必须跟进去"
+        );
+
+        // 全目录遍历（CCS 方向收源文件走的就是这条）要能看到链接后面的文件。
+        let mut files = Vec::new();
+        collect_local_sources(&project, &project, &[], &mut files).unwrap();
+        let paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
+        assert!(
+            paths.iter().any(|path| path.ends_with("main.c")),
+            "{paths:?}"
+        );
+        assert!(
+            paths.iter().any(|path| path.ends_with("driver.c")),
+            "junction 后面的源文件被漏掉了：{paths:?}"
+        );
+        assert!(
+            paths.iter().any(|path| path.ends_with("driver.h")),
+            "junction 后面的头文件被漏掉了：{paths:?}"
+        );
     }
 
     /// 单 Target 工程不该冒出多 Target 的警告。
