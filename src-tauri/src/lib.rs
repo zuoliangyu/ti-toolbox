@@ -68,9 +68,19 @@ async fn discover_keil_environment(
     .map_err(|error| format!("Keil 环境自动检测任务异常结束：{error}"))?
 }
 
+// 下面三个命令都要跑几秒到几十秒：一键配置连拉九次 reg.exe、解析工程要遍历整棵目录树、
+// 转换要复制几百 MB 源码。Tauri 2 只把 async 命令交给 async_runtime，同步命令直接在主
+// 线程上跑，宿主窗口的消息循环整段时间停摆——标题栏拖不动，Windows 会把它 ghost 成
+// 「未响应」。和本文件里其余重活命令保持一致，统一走 spawn_blocking。
 #[tauri::command]
-fn configure_keil_sysconfig(request: KeilSysConfigRequest) -> Result<KeilSysConfigResult, String> {
-    ti_toolbox_core::configure_keil_sysconfig(&request)
+async fn configure_keil_sysconfig(
+    request: KeilSysConfigRequest,
+) -> Result<KeilSysConfigResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        ti_toolbox_core::configure_keil_sysconfig(&request)
+    })
+    .await
+    .map_err(|error| format!("Keil 环境配置任务异常结束：{error}"))?
 }
 
 /// Pack 下载页的地址不是常量：`?q={device}` 里的芯片型号来自 .cproject，
@@ -120,13 +130,19 @@ fn open_external_link(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn inspect_project(project_path: String) -> Result<ProjectInspection, String> {
-    ti_toolbox_core::inspect_project(Path::new(&project_path))
+async fn inspect_project(project_path: String) -> Result<ProjectInspection, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        ti_toolbox_core::inspect_project(Path::new(&project_path))
+    })
+    .await
+    .map_err(|error| format!("工程解析任务异常结束：{error}"))?
 }
 
 #[tauri::command]
-fn convert_project(request: ConversionRequest) -> Result<ConversionReport, String> {
-    ti_toolbox_core::convert_project(&request)
+async fn convert_project(request: ConversionRequest) -> Result<ConversionReport, String> {
+    tauri::async_runtime::spawn_blocking(move || ti_toolbox_core::convert_project(&request))
+        .await
+        .map_err(|error| format!("工程转换任务异常结束：{error}"))?
 }
 
 #[tauri::command]

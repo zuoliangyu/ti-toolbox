@@ -28,7 +28,12 @@
     "active": true,
     "targets": ["nsis"],
     "createUpdaterArtifacts": true,
-    "icon": ["icons/icon.ico"]
+    "icon": ["icons/icon.ico"],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "embedBootstrapper"
+      }
+    }
   },
   "plugins": {
     "updater": {
@@ -36,6 +41,7 @@
       "endpoints": [
         "https://github.com/zuoliangyu/ti-toolbox/releases/latest/download/latest.json"
       ],
+      "timeout": 10000,
       "windows": {
         "installMode": "passive"
       }

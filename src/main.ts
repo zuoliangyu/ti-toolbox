@@ -285,6 +285,7 @@ app.innerHTML = `
            期间用户什么也听不见、什么也做不了。构建结果由 #status 那个 role="status" 区域播报，
            这里改成 role="log" + aria-live="off"：需要时可以自己 Tab 过来翻，但不主动打断。 -->
       <pre id="terminal-log" role="log" aria-live="off" aria-label="构建日志" tabindex="0">READY  等待操作</pre>
+      <button type="button" id="log-follow" class="log-follow" hidden>↓ 回到最新</button>
       <footer><span><i></i><b id="terminal-state">就绪</b></span><span id="terminal-context">CCS ↔ Keil</span><span>本机操作</span></footer>
     </section>
 
@@ -324,6 +325,7 @@ const aboutDialog = element<HTMLDialogElement>("about-dialog");
 const resourcesDialog = element<HTMLDialogElement>("resources-dialog");
 const terminalLog = element<HTMLPreElement>("terminal-log");
 const cancelBuildButton = element<HTMLButtonElement>("cancel-build");
+const logFollowButton = element<HTMLButtonElement>("log-follow");
 const terminalState = element<HTMLElement>("terminal-state");
 const terminalContext = element<HTMLElement>("terminal-context");
 const logTitle = element<HTMLElement>("log-title");
@@ -383,6 +385,12 @@ modeSetupButton.addEventListener("click", exclusive(() => setMode("setup")));
 element("direction-ccs").addEventListener("click", () => element<HTMLButtonElement>("pick-project").click());
 element("direction-keil").addEventListener("click", () => element<HTMLButtonElement>("pick-project").click());
 element("clear-log").addEventListener("click", clearLog);
+logFollowButton.addEventListener("click", () => {
+  scrollLogToBottom();
+  updateLogFollowState();
+});
+// 用户自己滚动时立刻更新按钮的显隐，不用等下一帧日志刷新。
+terminalLog.addEventListener("scroll", updateLogFollowState);
 cancelBuildButton.addEventListener("click", cancelRunningBuild);
 element("check-update").addEventListener("click", exclusive(() => checkForUpdates(true)));
 element("show-resources").addEventListener("click", () => resourcesDialog.showModal());
@@ -559,10 +567,14 @@ ccsBuildMode.addEventListener("change", exclusive(discardSourceValidation));
 convertButton.addEventListener("click", exclusive(convertProject));
 setWorkspacePanelWidth(workspaceHeader.getBoundingClientRect().width);
 // 启动序列也走同一把锁：界面一出来用户就点一下，否则会和初始的环境检测撞上。
+// 但更新检查必须留在锁外——它要连 GitHub，网络不通时 check() 会卡几十秒到几分钟，
+// 而 exclusive 命中 running 时是直接 return（不排队、不提示），非手动路径的
+// checkForUpdates 又不调 setBusy。放锁里的话，这段时间用户点「选择工程 / 解析 /
+// 自动检测 / 开始转换」全部毫无反应，按钮连灰都不灰，看上去就是程序卡死了。
 exclusive(async () => {
   await setMode(appMode);
-  await checkForUpdates();
 })();
+void checkForUpdates();
 
 /// 把一个会改状态的动作包成「同一时刻只跑一个」。
 ///
@@ -687,8 +699,18 @@ async function setMode(mode: AppMode): Promise<void> {
     packLabel.textContent = "CMSIS Pack（CCS → Keil 必需）";
     keilLabel.textContent = "Keil 安装目录（可选）";
     sysconfigLabel.textContent = "SysConfig 根目录（可选）";
-    if (environment) renderEnvironment(environment);
-    else {
+    if (environment) {
+      renderEnvironment(environment);
+      // renderEnvironment 只画面板，步骤条留给调用方——不补这一行，第 2 步会一直停在
+      // 从 setup 模式带回来的状态上，出现「进度条显示已完成、下面却写着还需设置」。
+      markStep("resource", environmentReady() ? "ready" : "error");
+    } else if (inspection && projectInput.value) {
+      // detectKeilEnvironment 会无条件把 environment 清成 null（它和转换模式共用那几个
+      // 输入框，清空是有意的失效标记）。但切回来时不重新检测的话，用户明明已经走完
+      // 「选工程 → 检测通过 → 严格验证通过」，去 setup 页看一眼回来，转换和构建验证
+      // 双双变灰，还要手动再点一次本来就是秒级的自动检测。
+      await detectEnvironment();
+    } else {
       resourceResult.className = "inline-result muted resource-result";
       resourceResult.replaceChildren(
         resultDot(),
@@ -696,6 +718,7 @@ async function setMode(mode: AppMode): Promise<void> {
         packDownloadButton,
       );
       packDownloadButton.hidden = true;
+      markStep("resource", "idle");
     }
   }
   updateActionState();
@@ -1155,7 +1178,9 @@ function setBusy(busy: boolean, title?: string, detail?: string): void {
   document.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLSelectElement>(
     "button, input, select",
   ).forEach((control) => {
-    if (control === cancelBuildButton) return;
+    // 取消按钮和「回到最新」都必须在构建期间保持可用：一个是唯一的止损出口，
+    // 另一个是翻完历史日志后回到实时输出的唯一办法。
+    if (control === cancelBuildButton || control === logFollowButton) return;
     control.disabled = busy;
   });
   if (title) {
@@ -1268,6 +1293,10 @@ function flushLog(): void {
   if (!logBuffer) return;
   const pending = logBuffer;
   logBuffer = "";
+  // 追加之前先记住用户是不是正贴着底部看。原先这里无条件滚到底，而构建期间每帧都会
+  // 刷一次：滚轮刚往上滚，≤16ms 后就被拽回底部，PageUp 同理，等于翻不了历史日志。
+  // 而看构建日志恰恰是这个工具的核心场景。留 32px 容差，避免因为分数像素判错。
+  const stickToBottom = isLogScrolledToBottom();
   terminalLog.append(pending);
   logEmpty = false;
   for (const character of pending) if (character === "\n") logLines += 1;
@@ -1278,7 +1307,22 @@ function flushLog(): void {
     terminalLog.textContent = `… 已省略较早的 ${dropped} 行，完整日志见构建报告 …\n${lines.slice(dropped).join("\n")}`;
     logLines = lines.length - dropped + 1;
   }
+  if (stickToBottom) scrollLogToBottom();
+  updateLogFollowState();
+}
+
+/// 距底部 32px 以内就算「贴着底部」。构建时日志一直在长，要求严格相等永远不成立。
+function isLogScrolledToBottom(): boolean {
+  return terminalLog.scrollHeight - terminalLog.scrollTop - terminalLog.clientHeight < 32;
+}
+
+function scrollLogToBottom(): void {
   terminalLog.scrollTop = terminalLog.scrollHeight;
+}
+
+/// 用户往上翻之后，得有个显眼的回去的办法——否则日志还在涨，手动滚到底很难。
+function updateLogFollowState(): void {
+  logFollowButton.hidden = isLogScrolledToBottom();
 }
 
 function clearLog(): void {
@@ -1288,6 +1332,7 @@ function clearLog(): void {
   logLines = 0;
   logEmpty = true;
   terminalLog.textContent = "";
+  updateLogFollowState();
 }
 
 function appendLog(message: string): void {
