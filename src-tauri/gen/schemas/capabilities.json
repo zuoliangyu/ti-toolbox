@@ -1,1 +1,0 @@
-{"default":{"identifier":"default","description":"主窗口所需权限","local":true,"windows":["main"],"permissions":["core:default","dialog:allow-open","dialog:allow-confirm","dialog:allow-message","process:allow-restart","updater:default"]}}
