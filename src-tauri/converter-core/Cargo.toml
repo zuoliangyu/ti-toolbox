@@ -7,6 +7,11 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+# 仅用于把 reg.exe 的输出按系统代码页解码，见 lib.rs 的 decode_console_bytes。
+# tauri 已经依赖同一版本，这里不会引入额外的编译开销。
+windows-sys = { version = "0.61", features = ["Win32_Globalization"] }
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

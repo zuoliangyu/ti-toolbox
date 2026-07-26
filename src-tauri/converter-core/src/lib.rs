@@ -538,6 +538,54 @@ fn collect_sysconfig_paths(root: &Path, depth: usize, candidates: &mut Vec<PathB
     }
 }
 
+/// `reg.exe` 把结果按系统/控制台代码页写出（中文 Windows 上是 CP936），从来不是 UTF-8。
+/// 直接 `from_utf8_lossy` 会把所有非 ASCII 变成 U+FFFD，而注册表里存的恰恰是安装路径和
+/// 「TI工具箱 SysConfig」这样的标题——一旦变成问号，本工具就认不出自己上次写进 Keil
+/// Tools 菜单的槽位，用户每点一次一键配置就多占一格。
+///
+/// Tauri 应用是 GUI 子系统、根本没有控制台，`chcp 65001` 之类的办法用不上，
+/// 所以这里直接按代码页解码。
+#[cfg(windows)]
+fn decode_console_bytes(bytes: &[u8]) -> String {
+    use windows_sys::Win32::Globalization::MultiByteToWideChar;
+
+    // 重定向到管道时 Windows 控制台程序用的是 OEM 代码页；中文 Windows 上 OEM 与 ANSI
+    // 都是 936，差异只在西文系统上体现（437/850 对 1252），那里又基本只有 ASCII。
+    const CP_OEMCP: u32 = 1;
+
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let length = bytes.len().min(i32::MAX as usize) as i32;
+    let needed = unsafe {
+        MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), length, std::ptr::null_mut(), 0)
+    };
+    if needed <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut wide = vec![0u16; needed as usize];
+    let written = unsafe {
+        MultiByteToWideChar(
+            CP_OEMCP,
+            0,
+            bytes.as_ptr(),
+            length,
+            wide.as_mut_ptr(),
+            needed,
+        )
+    };
+    if written <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    wide.truncate(written as usize);
+    String::from_utf16_lossy(&wide)
+}
+
+#[cfg(not(windows))]
+fn decode_console_bytes(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 fn query_registry_string(key: &str, value: &str) -> Option<String> {
     let output = Command::new("reg")
         .args(["query", key, "/v", value])
@@ -546,7 +594,7 @@ fn query_registry_string(key: &str, value: &str) -> Option<String> {
     if !output.status.success() {
         return None;
     }
-    String::from_utf8_lossy(&output.stdout)
+    decode_console_bytes(&output.stdout)
         .lines()
         .find_map(|line| {
             let line = line.trim();
@@ -606,11 +654,7 @@ pub fn configure_keil_sysconfig(
         });
     }
 
-    add_registry_value(&key, &format!("Mfg{slot}"), "REG_DWORD", "2304")?;
-    add_registry_value(&key, &format!("Mid{slot}"), "REG_SZ", &working_directory)?;
-    add_registry_value(&key, &format!("Mex{slot}"), "REG_SZ", &command)?;
-    add_registry_value(&key, &format!("Mag{slot}"), "REG_SZ", &arguments)?;
-    add_registry_value(&key, &format!("Mtx{slot}"), "REG_SZ", &title)?;
+    write_keil_tool_slot(&key, slot, &working_directory, &command, &arguments, &title)?;
     Ok(KeilSysConfigResult {
         changed: true,
         slot,
@@ -735,6 +779,8 @@ fn replace_config_line(content: &str, prefix: &str, replacement: &str) -> Result
     Ok(lines)
 }
 
+/// Keil 安装时用本机代码页写入这个键名，中文系统上「µVision5」会被写成乱码的
+/// 「礦ision5」，两种拼法在真实机器上都出现过，所以三个候选都要试。
 fn keil_tool_registry_key() -> Option<String> {
     ["礦ision5", "µVision5", "UVision5"]
         .into_iter()
@@ -755,7 +801,7 @@ fn query_registry_key(key: &str) -> Result<String, String> {
         .map_err(|error| format!("无法读取 Keil Tools 配置：{error}"))?;
     // 键不存在时 reg.exe 以非零码退出，这里当成「没配过」而非错误，返回空串。
     if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        Ok(decode_console_bytes(&output.stdout))
     } else {
         Ok(String::new())
     }
@@ -813,6 +859,47 @@ fn normalize_registry_command(value: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Keil Tools 菜单的一个槽位由 5 个值共同描述：写到一半失败会在菜单里留下一个
+/// 「有标题、没命令」的坏条目，用户点下去只会报错，而且下次运行时这个槽位已被占用。
+///
+/// 所以逐个记录写成功的值，任何一步失败就把整个槽位删干净——回到「没配过」的状态，
+/// 用户重跑一次一键配置即可。复用自己上次的槽位时这会连旧配置一起删掉，
+/// 但半截的菜单项比缺一项更糟，宁可让用户重来一次。
+fn write_keil_tool_slot(
+    key: &str,
+    slot: u8,
+    working_directory: &str,
+    command: &str,
+    arguments: &str,
+    title: &str,
+) -> Result<(), String> {
+    let values = [
+        (format!("Mfg{slot}"), "REG_DWORD", "2304"),
+        (format!("Mid{slot}"), "REG_SZ", working_directory),
+        (format!("Mex{slot}"), "REG_SZ", command),
+        (format!("Mag{slot}"), "REG_SZ", arguments),
+        (format!("Mtx{slot}"), "REG_SZ", title),
+    ];
+    let mut written: Vec<&str> = Vec::new();
+    for (name, kind, value) in &values {
+        let Err(error) = add_registry_value(key, name, kind, value) else {
+            written.push(name);
+            continue;
+        };
+        let rolled_back = written
+            .iter()
+            .all(|name| delete_registry_value(key, name).is_ok());
+        return Err(if rolled_back {
+            error
+        } else {
+            format!(
+                "{error}；且未能清理已写入的部分，请在 Keil 的 Tools 菜单中手动删除第 {slot} 项"
+            )
+        });
+    }
+    Ok(())
+}
+
 fn add_registry_value(key: &str, name: &str, kind: &str, value: &str) -> Result<(), String> {
     let output = Command::new("reg")
         .args(["add", key, "/v", name, "/t", kind, "/d", value, "/f"])
@@ -823,6 +910,18 @@ fn add_registry_value(key: &str, name: &str, kind: &str, value: &str) -> Result<
         .success()
         .then_some(())
         .ok_or_else(|| format!("写入 Keil Tools 配置项 {name} 失败"))
+}
+
+fn delete_registry_value(key: &str, name: &str) -> Result<(), String> {
+    let output = Command::new("reg")
+        .args(["delete", key, "/v", name, "/f"])
+        .output()
+        .map_err(|error| format!("无法清理 Keil Tools 配置：{error}"))?;
+    output
+        .status
+        .success()
+        .then_some(())
+        .ok_or_else(|| format!("清理 Keil Tools 配置项 {name} 失败"))
 }
 
 pub fn validate_project_build_with_progress<F>(
