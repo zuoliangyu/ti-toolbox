@@ -1798,7 +1798,7 @@ pub fn convert_project(request: &ConversionRequest) -> Result<ConversionReport, 
     // 生成阶段失败时删，列文件、腾出输出目录、改名这三步失败都会把几百 MB 留在盘上。
     let mut staging = ScopedDir::create(staging_path(output_path))?;
     let staging_dir = staging.path().to_path_buf();
-    let copied = copy_project_sources(project_path, &inspection, &staging_dir)?;
+    let (copied, copy_warnings) = copy_project_sources(project_path, &inspection, &staging_dir)?;
     let (mut generated_files, mut warnings) = match inspection.kind {
         ProjectKind::Ccs => generate_keil(
             &inspection,
@@ -1813,6 +1813,8 @@ pub fn convert_project(request: &ConversionRequest) -> Result<ConversionReport, 
     };
     generated_files.extend(list_relative_files(&staging_dir)?);
     dedup(&mut generated_files);
+    // 顺序：解析阶段的警告最靠前，然后是复制阶段跳过的文件，最后才是生成阶段的说明。
+    warnings.splice(0..0, copy_warnings);
     warnings.splice(0..0, inspection.warnings.clone());
     if output_path.exists() {
         // 必须是 remove_dir 而不是 remove_dir_all：这里要腾出的只可能是一个空目录
@@ -1880,13 +1882,19 @@ fn copy_project_sources(
     project_path: &Path,
     inspection: &ProjectInspection,
     output: &Path,
-) -> Result<Vec<CopiedFile>, String> {
+) -> Result<(Vec<CopiedFile>, Vec<String>), String> {
     let root = if project_path.is_dir() {
         project_path
     } else {
         project_path.parent().ok_or("无法确定源工程目录")?
     };
     let mut copied = Vec::new();
+    // 跳过的文件必须被记下来。原先是 `if !source.is_file() { continue; }` 无声吞掉，
+    // 只有一个文件都没复制成功时才会报错——别人发来的工程相对层级对不上时，转换
+    // 报「成功」但少一批 .c，用户要到链接报未定义符号才发现。
+    let mut missing = Vec::new();
+    let mut outside = Vec::new();
+    let mut attempted_sources = 0usize;
     for file in &inspection.files {
         let lower = file.path.to_ascii_lowercase();
         if lower.contains("startup_") {
@@ -1901,10 +1909,20 @@ fn copy_project_sources(
         {
             continue;
         }
-        let source = resolve_source_file(project_path, root, &file.path, inspection.kind)?;
-        if !source.is_file() {
-            continue;
+        if file.file_type != "header" {
+            attempted_sources += 1;
         }
+        let source = match resolve_source_file(project_path, root, &file.path, inspection.kind)? {
+            ResolvedSource::Found(path) => path,
+            ResolvedSource::Missing => {
+                missing.push(file.path.clone());
+                continue;
+            }
+            ResolvedSource::Outside(path) => {
+                outside.push(format!("{} → {}", file.path, path.display()));
+                continue;
+            }
+        };
         let relative = safe_source_path(&file.path);
         let target = output.join(&relative);
         if let Some(parent) = target.parent() {
@@ -1924,7 +1942,52 @@ fn copy_project_sources(
     if copied.is_empty() {
         return Err("源工程没有可转换的 C/C++、头文件、汇编或 SysConfig 文件".into());
     }
-    Ok(copied)
+
+    let mut warnings = Vec::new();
+    if !outside.is_empty() {
+        warnings.push(format!(
+            "以下文件在工程描述里指向工程目录之外，出于安全考虑未复制：{}",
+            preview_list(&outside)
+        ));
+    }
+    if !missing.is_empty() {
+        warnings.push(format!(
+            "以下 {} 个文件在工程里列出但磁盘上不存在，已跳过：{}",
+            missing.len(),
+            preview_list(&missing)
+        ));
+    }
+    // 少几个头文件还能救，少一大半源文件就是工程层级对不上，转出来必然链接失败。
+    // 与其交付一个「转换成功」的残缺工程，不如当场停下来说清楚。
+    //
+    // 只统计「找不到」的，不算越界被拒的：后者是安全策略主动挡下的正常结果，工程本身
+    // 的层级没有问题——把两者混在一起，一个引用了共享驱动目录的正常工程会被误判成
+    // 「解压层级不对」而整个转换失败。越界另有单独的警告说明。
+    //
+    // 另外要求至少缺 3 个：小工程里少一个文件是常事（被注释掉的实验代码、换了名字忘了
+    // 从 Group 里删），一个 3 文件的工程少 1 个就到 33%，光看比例会把它误判成灾难。
+    let missing_sources = missing
+        .iter()
+        .filter(|path| !path.to_ascii_lowercase().ends_with(".h"))
+        .count();
+    if missing_sources >= 3 && missing_sources * 10 > attempted_sources * 3 {
+        return Err(format!(
+            "源工程里有 {missing_sources}/{attempted_sources} 个源文件无法定位，转换结果不会完整。\
+             通常是工程被移动过或压缩包解压层级不对；请确认选择的是包含工程文件的那一层目录。\
+             缺失清单：{}",
+            preview_list(&missing)
+        ));
+    }
+    Ok((copied, warnings))
+}
+
+/// 警告里最多列前几项：一个工程可能缺几十个文件，全列出来会把界面刷爆。
+fn preview_list(values: &[String]) -> String {
+    const MAX: usize = 8;
+    if values.len() <= MAX {
+        return values.join("、");
+    }
+    format!("{}… 等共 {} 项", values[..MAX].join("、"), values.len())
 }
 
 fn include_ccs_sysconfig_outputs(
@@ -2038,28 +2101,69 @@ fn find_named_file(
     Ok(None)
 }
 
+/// 源文件路径的解析结果。
+///
+/// 原先这个函数在两条候选都不存在时仍返回 `Ok(直接拼出来的路径)`，调用方再用
+/// `if !source.is_file() { continue; }` 无声跳过——别人发来的工程相对层级对不上时，
+/// 转换会「成功」但少一批 .c，用户拿到手才发现链接报未定义符号。现在把「没找到」和
+/// 「越界」都变成显式结果，交给调用方汇总成警告。
+enum ResolvedSource {
+    Found(PathBuf),
+    Missing,
+    /// 解析出的真实路径落在工程目录之外。
+    Outside(PathBuf),
+}
+
+/// 把工程描述文件里的相对路径解析成磁盘上的真实文件，并挡住逃出工程目录的路径。
+///
+/// `relative` 来自不可信输入：Keil 侧是 `.uvprojx` 的 `<FilePath>`，CCS 侧是
+/// `.projectspec` 的 `path`。Windows 上 `root.join("C:\\...")` 会整体替换成那个绝对
+/// 路径，`..\` 也照常上行——别人发来的工程可以借此让转换把磁盘上任意 .c/.h 收进输出，
+/// 用户再把结果打包发回去。写侧的 `safe_source_path` 只决定落盘位置，拦不住读侧。
 fn resolve_source_file(
     selected: &Path,
     root: &Path,
     relative: &str,
     kind: ProjectKind,
-) -> Result<PathBuf, String> {
-    let direct = root.join(relative);
-    if direct.is_file() {
-        return Ok(direct);
-    }
+) -> Result<ResolvedSource, String> {
+    // Keil 工程的相对路径是相对 .uvprojx 所在目录的，用户却可能选了它的上级目录，
+    // 所以这两个根都算合法边界。
+    let mut allowed = vec![root.to_path_buf()];
+    let mut candidates = vec![root.join(relative)];
     if kind == ProjectKind::Keil {
         let uvprojx = if selected.is_file() {
             selected.to_path_buf()
         } else {
             find_project_file(selected, "uvprojx", 3)?.ok_or("未找到 Keil 工程文件")?
         };
-        let from_project = uvprojx.parent().unwrap_or(root).join(relative);
-        if from_project.is_file() {
-            return Ok(from_project);
+        if let Some(parent) = uvprojx.parent() {
+            allowed.push(parent.to_path_buf());
+            candidates.push(parent.join(relative));
         }
     }
-    Ok(direct)
+    let boundaries: Vec<PathBuf> = allowed
+        .iter()
+        .filter_map(|path| path.canonicalize().ok())
+        .collect();
+
+    let mut outside = None;
+    for candidate in candidates {
+        if !candidate.is_file() {
+            continue;
+        }
+        // canonicalize 会解开 `..` 和符号链接，逃逸判断必须在解开之后做。
+        let Ok(resolved) = candidate.canonicalize() else {
+            continue;
+        };
+        if boundaries.is_empty() || boundaries.iter().any(|root| resolved.starts_with(root)) {
+            return Ok(ResolvedSource::Found(candidate));
+        }
+        outside.get_or_insert(resolved);
+    }
+    Ok(match outside {
+        Some(path) => ResolvedSource::Outside(path),
+        None => ResolvedSource::Missing,
+    })
 }
 
 fn safe_source_path(path: &str) -> PathBuf {
@@ -4058,6 +4162,87 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
             .collect();
         assert!(leftovers.is_empty(), "暂存目录残留：{leftovers:?}");
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 工程描述文件是不可信输入。Windows 上 `root.join("C:\\...")` 会整体替换成那个
+    /// 绝对路径，`..\` 也照常上行——别人发来的 .uvprojx 可以借此让转换把磁盘上任意
+    /// 文件收进输出，用户再把结果打包发回去。
+    #[test]
+    fn refuses_source_paths_that_escape_the_project_directory() {
+        let root = temp_dir("e2e-path-escape");
+        let sdk = synthetic_sdk(&root, "MSPM0G3507");
+        let project = synthetic_keil_project(&root);
+        let output = root.join("output");
+
+        // 工程目录之外的「机密」文件。
+        let secret = root.join("secret.c");
+        fs::write(&secret, "const char *token = \"do-not-leak\";\n").unwrap();
+
+        // 让 .uvprojx 用 ..\ 指向它，另外再放一个根本不存在的文件。
+        fs::write(
+            project.join("Blinky.uvprojx"),
+            r#"<Project><Targets><Target><TargetName>Blinky</TargetName><TargetOption><TargetCommonOption><Device>MSPM0G3507</Device></TargetCommonOption></TargetOption><Groups><Group><GroupName>App</GroupName><Files><File><FileName>main.c</FileName><FileType>1</FileType><FilePath>main.c</FilePath></File><File><FileName>secret.c</FileName><FileType>1</FileType><FilePath>..\secret.c</FilePath></File><File><FileName>ghost.c</FileName><FileType>1</FileType><FilePath>ghost.c</FilePath></File></Files></Group></Groups></Target></Targets></Project>"#,
+        )
+        .unwrap();
+
+        let report = convert_project(&ConversionRequest {
+            project_path: project.to_string_lossy().into_owned(),
+            sdk_path: sdk.to_string_lossy().into_owned(),
+            pack_path: String::new(),
+            sysconfig_path: String::new(),
+            output_path: output.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+
+        // 越界文件不能出现在输出里的任何位置。
+        let leaked: Vec<String> = list_relative_files(&output)
+            .unwrap()
+            .into_iter()
+            .filter(|path| path.to_ascii_lowercase().contains("secret"))
+            .collect();
+        assert!(leaked.is_empty(), "工程外的文件被打包进输出：{leaked:?}");
+
+        // 两类跳过都要有警告，不能静默。
+        let warnings = report.warnings.join("\n");
+        assert!(warnings.contains("工程目录之外"), "{warnings}");
+        assert!(warnings.contains("secret.c"), "{warnings}");
+        assert!(warnings.contains("ghost.c"), "{warnings}");
+
+        // 正常文件照常复制。
+        assert!(output.join("src/main.c").is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 少几个头文件还能救，少一大半源文件就是工程层级对不上，转出来必然链接失败——
+    /// 与其交付一个「转换成功」的残缺工程，不如当场停下来。
+    #[test]
+    fn stops_when_most_source_files_cannot_be_located() {
+        let root = temp_dir("e2e-mostly-missing");
+        let sdk = synthetic_sdk(&root, "MSPM0G3507");
+        let project = synthetic_keil_project(&root);
+        let output = root.join("output");
+
+        // 四个源文件里只有 main.c 真的存在。
+        fs::write(
+            project.join("Blinky.uvprojx"),
+            r#"<Project><Targets><Target><TargetName>Blinky</TargetName><TargetOption><TargetCommonOption><Device>MSPM0G3507</Device></TargetCommonOption></TargetOption><Groups><Group><GroupName>App</GroupName><Files><File><FileName>main.c</FileName><FileType>1</FileType><FilePath>main.c</FilePath></File><File><FileName>a.c</FileName><FileType>1</FileType><FilePath>src/a.c</FilePath></File><File><FileName>b.c</FileName><FileType>1</FileType><FilePath>src/b.c</FilePath></File><File><FileName>c.c</FileName><FileType>1</FileType><FilePath>src/c.c</FilePath></File></Files></Group></Groups></Target></Targets></Project>"#,
+        )
+        .unwrap();
+
+        let error = convert_project(&ConversionRequest {
+            project_path: project.to_string_lossy().into_owned(),
+            sdk_path: sdk.to_string_lossy().into_owned(),
+            pack_path: String::new(),
+            sysconfig_path: String::new(),
+            output_path: output.to_string_lossy().into_owned(),
+        })
+        .unwrap_err();
+
+        assert!(error.contains("无法定位"), "{error}");
+        assert!(error.contains("解压层级"), "提示要能指导用户：{error}");
+        // 失败后不能把半成品留在盘上。
+        assert!(!output.exists(), "失败后输出目录不该存在");
         fs::remove_dir_all(root).unwrap();
     }
 
