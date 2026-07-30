@@ -934,6 +934,8 @@ impl BuildContext<'_> {
     }
 }
 
+// 该公共边界原样接收构建参数和进度/取消回调，封装成一次性参数对象只会增加调用复杂度。
+#[allow(clippy::too_many_arguments)]
 pub fn validate_project_build_with_progress<F, C>(
     project_path: &Path,
     project_kind: Option<ProjectKind>,

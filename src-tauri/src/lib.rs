@@ -151,6 +151,8 @@ async fn convert_project(request: ConversionRequest) -> Result<ConversionReport,
 }
 
 #[tauri::command]
+// 参数名是前端 IPC 契约；改成一次性请求对象会改变现有调用负载。
+#[allow(clippy::too_many_arguments)]
 async fn validate_project_build(
     app: tauri::AppHandle,
     project_path: String,
