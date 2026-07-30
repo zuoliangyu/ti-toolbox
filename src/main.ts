@@ -407,6 +407,7 @@ const RELEASES_LATEST_URL = "https://github.com/zuoliangyu/ti-toolbox/releases/l
 let environment: EnvironmentDiscovery | null = null;
 let setupEnvironment: KeilEnvironmentDiscovery | null = null;
 let inspection: ProjectInspection | null = null;
+let selectedProjectKind: ProjectKind | null = null;
 const savedMode = setting("mode", "convert");
 let appMode: AppMode = savedMode === "setup" ? "setup" : "convert";
 let sourceValidatedPath = "";
@@ -447,8 +448,8 @@ void listen<[string, string]>("build-log", ({ payload: [operationId, chunk] }) =
 
 modeConvertButton.addEventListener("click", exclusive(() => setMode("convert")));
 modeSetupButton.addEventListener("click", exclusive(() => setMode("setup")));
-element("direction-ccs").addEventListener("click", () => element<HTMLButtonElement>("pick-project").click());
-element("direction-keil").addEventListener("click", () => element<HTMLButtonElement>("pick-project").click());
+element("direction-ccs").addEventListener("click", exclusive(() => selectProjectKind("ccs")));
+element("direction-keil").addEventListener("click", exclusive(() => selectProjectKind("keil")));
 element("clear-log").addEventListener("click", clearLog);
 logFollowButton.addEventListener("click", () => {
   scrollLogToBottom();
@@ -595,6 +596,8 @@ environmentPathInputs.forEach(([input, storageKey]) => {
 });
 
 projectInput.addEventListener("input", () => {
+  selectedProjectKind = null;
+  renderProjectKindSelection(null);
   inspection = null;
   environment = null;
   markStep("project", "idle");
@@ -619,6 +622,12 @@ outputInput.addEventListener("change", () => {
 });
 
 element("pick-project").addEventListener("click", exclusive(async () => {
+  selectedProjectKind = null;
+  renderProjectKindSelection(null);
+  await pickProject();
+}));
+
+async function pickProject(): Promise<void> {
   const selected = await open({ directory: true, multiple: false, defaultPath: projectInput.value || undefined });
   if (typeof selected === "string") {
     await discardSourceValidation();
@@ -629,7 +638,7 @@ element("pick-project").addEventListener("click", exclusive(async () => {
     markStep("resource", "idle");
     await inspectProject();
   }
-}));
+}
 
 element("pick-output").addEventListener("click", exclusive(async () => {
   const selected = await open({ directory: true, multiple: false, defaultPath: outputInput.value || undefined });
@@ -754,6 +763,18 @@ async function openExternalLink(url: string): Promise<void> {
   }
 }
 
+function renderProjectKindSelection(kind: ProjectKind | null): void {
+  element("direction-ccs").setAttribute("aria-pressed", String(kind === "ccs"));
+  element("direction-keil").setAttribute("aria-pressed", String(kind === "keil"));
+}
+
+async function selectProjectKind(kind: ProjectKind): Promise<void> {
+  selectedProjectKind = kind;
+  renderProjectKindSelection(kind);
+  if (projectInput.value) await inspectProject();
+  else await pickProject();
+}
+
 async function setMode(mode: AppMode): Promise<void> {
   appMode = mode;
   saveSetting("mode", mode);
@@ -821,6 +842,7 @@ async function detectEnvironment(): Promise<void> {
     environment = await invoke<EnvironmentDiscovery>("discover_environment", {
       request: {
         projectPath: projectInput.value,
+        projectKind: inspection.kind,
         sdkPath: sdkInput.value,
         packPath: packInput.value,
         ccsPath: ccsInput.value,
@@ -1059,12 +1081,15 @@ async function inspectProject(): Promise<void> {
   setBusy(true, "正在解析源工程", "读取工程配置和文件清单…");
   let parsed = false;
   try {
-    inspection = await invoke<ProjectInspection>("inspect_project", { projectPath: projectInput.value });
+    inspection = await invoke<ProjectInspection>("inspect_project", {
+      projectPath: projectInput.value,
+      projectKind: selectedProjectKind,
+    });
+    selectedProjectKind = inspection.kind;
     renderInspection(inspection);
     // 选中态只用 aria-pressed 表达，样式跟着它走（和上面的 .mode-tabs 一个路子），
     // 免得视觉高亮和无障碍状态各记一份、迟早对不上。
-    element("direction-ccs").setAttribute("aria-pressed", String(inspection.kind === "ccs"));
-    element("direction-keil").setAttribute("aria-pressed", String(inspection.kind === "keil"));
+    renderProjectKindSelection(inspection.kind);
     directionView.textContent = `${kindLabel(inspection.kind)} → ${kindLabel(inspection.targetKind)}`;
     directionView.classList.add("ready");
     markStep("project", "ready");
@@ -1076,9 +1101,7 @@ async function inspectProject(): Promise<void> {
     inspectionView.textContent = errorMessage(error);
     directionView.textContent = "工程解析失败";
     directionView.classList.remove("ready");
-    // 解析失败就没有方向可言了，上一次成功解析留下的高亮要收回去。
-    element("direction-ccs").setAttribute("aria-pressed", "false");
-    element("direction-keil").setAttribute("aria-pressed", "false");
+    renderProjectKindSelection(selectedProjectKind);
     markStep("project", "error");
     showStatus("工程解析失败", errorMessage(error), true);
   } finally {
@@ -1115,7 +1138,7 @@ async function validateSourceProject(): Promise<void> {
   await discardSourceValidation();
   setBusy(true, `正在执行 ${kindLabel(inspection.kind)} 构建验证`, inspection.kind === "ccs" ? `${ccsInPlace ? "在原工程" : "在临时副本"}执行 Clean + Full Build，再关闭未使用 section 消除进行严格链接…` : "调用 Keil 构建源工程…");
   try {
-    const report = await runBuildValidation(projectInput.value, ccsInPlace);
+    const report = await runBuildValidation(projectInput.value, inspection.kind, ccsInPlace);
     renderBuildReport(inspectionView, report);
     sourceValidatedPath = report.success ? projectInput.value : "";
     sourceValidationFailed = !report.success;
@@ -1177,6 +1200,7 @@ async function convertProject(): Promise<void> {
     const report = await invoke<ConversionReport>("convert_project", {
       request: {
         projectPath: conversionProjectPath || projectInput.value,
+        projectKind: inspection.kind,
         sdkPath: sdkInput.value,
         packPath: packInput.value,
         sysconfigPath: sysconfigInput.value,
@@ -1205,7 +1229,7 @@ async function convertProject(): Promise<void> {
     showStatus(`转换完成，正在验证 ${kindLabel(report.targetKind)} 工程`, "调用目标工具链进行真实构建…");
     let validation: BuildValidationReport;
     try {
-      validation = await runBuildValidation(report.outputPath, false);
+      validation = await runBuildValidation(report.outputPath, report.targetKind, false);
     } catch (error) {
       // 工程已经生成好了，只是没验证成。取消属于用户的主动选择，不该报成红色失败。
       const cancelled = isCancellation(error);
@@ -1301,7 +1325,11 @@ function renderBuildReport(container: HTMLElement, report: BuildValidationReport
   container.append(result);
 }
 
-async function runBuildValidation(projectPath: string, ccsInPlace: boolean): Promise<BuildValidationReport> {
+async function runBuildValidation(
+  projectPath: string,
+  projectKind: ProjectKind,
+  ccsInPlace: boolean,
+): Promise<BuildValidationReport> {
   const operationId = crypto.randomUUID();
   logOperation = operationId;
   runningBuild = operationId;
@@ -1312,6 +1340,7 @@ async function runBuildValidation(projectPath: string, ccsInPlace: boolean): Pro
   try {
     return await invoke<BuildValidationReport>("validate_project_build", {
       projectPath,
+      projectKind,
       ccsPath: ccsInput.value,
       keilPath: keilInput.value,
       ccsInPlace,

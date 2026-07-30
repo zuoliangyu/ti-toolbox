@@ -2,7 +2,7 @@
 
 TI工具箱是一款面向 MSPM0 开发者的 Windows 桌面工具，可在 CCS 和 Keil 工程之间双向转换，并自动检测开发环境、验证转换前后的构建结果。它还可以将 TI SysConfig 一键配置到 Keil Tools 菜单。
 
-当前版本：`1.0.2`
+当前版本：`1.0.3`
 
 [下载最新版](https://github.com/zuoliangyu/ti-toolbox/releases/latest) · [查看更新日志](CHANGELOG.md)
 
@@ -46,7 +46,7 @@ TI工具箱是一款面向 MSPM0 开发者的 Windows 桌面工具，可在 CCS 
 
 ## 快速开始
 
-1. 打开顶部的“工程互转”，选择 CCS 或 Keil 工程目录。
+1. 打开顶部的“工程互转”。可以直接“选择工程”让工具自动识别；如果同一目录同时包含 CCS 和 Keil 工程，先点“CCS → Keil”或“Keil → CCS”手动指定方向，再选择该目录。
 2. 点击“解析工程”，确认自动检测到的 SDK、Pack、CCS、Keil 和 SysConfig 路径；路径也可直接粘贴或点击“浏览”选择。Keil 常见安装位置为 `D:\Keil_v5`，Pack 常见位置为 `D:\Keil_v5\ARM\Packs\TexasInstruments\MSPM0G1X0X_G3X0X_DFP\1.3.1`。
 3. CCS → Keil 必须先通过“严格构建验证”；Keil → CCS 可按需验证源工程。
 4. 选择一个不存在或内容为空的输出目录，然后开始转换。

@@ -51,7 +51,7 @@ fn check_search_depth(depth: u8) -> Result<(), String> {
 
 pub fn discover_environment(request: &EnvironmentRequest) -> Result<EnvironmentDiscovery, String> {
     check_search_depth(request.search_depth)?;
-    let inspection = inspect_project(Path::new(&request.project_path))?;
+    let inspection = inspect_project_as(Path::new(&request.project_path), request.project_kind)?;
     let mut warnings = Vec::new();
 
     let sdk = discover_sdk(&request.sdk_path);
@@ -936,6 +936,7 @@ impl BuildContext<'_> {
 
 pub fn validate_project_build_with_progress<F, C>(
     project_path: &Path,
+    project_kind: Option<ProjectKind>,
     ccs_path: &Path,
     keil_path: &Path,
     ccs_in_place: bool,
@@ -952,7 +953,7 @@ where
         progress: &mut progress,
         cancelled: &cancelled,
     };
-    match detect_project(project_path)? {
+    match project_kind.map_or_else(|| detect_project(project_path), Ok)? {
         ProjectKind::Ccs => validate_ccs_build(
             ccs_path,
             project_path,
@@ -1001,14 +1002,14 @@ fn validate_ccs_build(
         return Err(format!("CCS 缺少构建工具：{}", gmake.display()));
     }
 
-    let inspection = inspect_project(project_path)?;
+    let inspection = inspect_ccs(project_path)?;
     let project_root = if project_path.is_dir() {
         project_path
     } else {
         project_path.parent().ok_or("无法确定 CCS 工程目录")?
     };
     let projectspec = (!project_root.join(".cproject").is_file())
-        .then(|| find_project_file(project_root, "projectspec", 3))
+        .then(|| find_ccs_projectspec(project_root))
         .transpose()?
         .flatten();
     let import_location = projectspec.as_deref().unwrap_or(project_root);
@@ -1721,7 +1722,7 @@ pub fn convert_project(request: &ConversionRequest) -> Result<ConversionReport, 
     let sdk_path = Path::new(&request.sdk_path);
     let pack_path = Path::new(&request.pack_path);
     let output_path = Path::new(&request.output_path);
-    let inspection = inspect_project(project_path)?;
+    let inspection = inspect_project_as(project_path, request.project_kind)?;
     // 业务规则复核，不只靠前端那两处 if：CCS 的普通编译不会报告未使用 section 里的
     // Error，而那些符号转到 Keil 之后仍会参与链接——没过严格验证就转，交付的是一个
     // 注定链接失败的工程，而用户会以为是转换工具的问题。
@@ -2152,10 +2153,8 @@ impl SourceResolver {
                 allowed.push(parent.to_path_buf());
                 search_roots.push(parent.to_path_buf());
                 // .uvprojx 通常住在工程根下的 keil\ 子目录里，源文件放在上一层，用
-                // `..\empty.c` 引用——TI SDK 自带的样例就是这个布局。而本工具在工程根
-                // 同时存在 keil\ 和 ticlang\ 时会拒绝解析、要求用户选到更具体的子目录，
-                // 于是用户被迫选中 keil\，`..\` 就必然越界。不放行这一层的话，官方样例
-                // 工程一个都转不了（真机实测踩到）。
+                // `..\empty.c` 引用——TI SDK 自带的样例就是这个布局。用户和无方向提示的
+                // 自动化调用仍可能直接选择 keil\，因此这一层必须是合法边界。
                 //
                 // 只放行一层：`..\empty.c` 可以，`..\..\..\secret.c` 和绝对路径仍然被挡。
                 if let Some(grandparent) = parent.parent() {
@@ -2593,10 +2592,30 @@ fn normalized_project_name(name: &str, suffix: &str) -> String {
 }
 
 pub fn inspect_project(path: &Path) -> Result<ProjectInspection, String> {
-    match detect_project(path)? {
+    inspect_project_as(path, None)
+}
+
+pub fn inspect_project_as(
+    path: &Path,
+    project_kind: Option<ProjectKind>,
+) -> Result<ProjectInspection, String> {
+    match project_kind.map_or_else(|| detect_project(path), Ok)? {
         ProjectKind::Ccs => inspect_ccs(path),
         ProjectKind::Keil => inspect_keil(path),
     }
+}
+
+fn find_ccs_projectspec(path: &Path) -> Result<Option<PathBuf>, String> {
+    if let Some(project) = find_project_file(path, "projectspec", 0)? {
+        return Ok(Some(project));
+    }
+    let ticlang = path.join("ticlang");
+    if ticlang.is_dir() {
+        if let Some(project) = find_project_file(&ticlang, "projectspec", 3)? {
+            return Ok(Some(project));
+        }
+    }
+    find_project_file(path, "projectspec", 3)
 }
 
 fn inspect_ccs(path: &Path) -> Result<ProjectInspection, String> {
@@ -2682,17 +2701,20 @@ fn inspect_keil(_path: &Path) -> Result<ProjectInspection, String> {
         fs::read_to_string(&uvprojx).map_err(|error| format!("无法读取 Keil 工程：{error}"))?;
     let xml =
         Element::parse(text.as_bytes()).map_err(|error| format!(".uvprojx 无法解析：{error}"))?;
-    let name = find_element(&xml, "TargetName")
+    let targets = collect_target_elements(&xml);
+    let target = targets.first().copied().unwrap_or(&xml);
+    let compiler = find_element(target, "Cads").unwrap_or(target);
+    let name = find_element(target, "TargetName")
         .and_then(Element::get_text)
         .map(|value| value.into_owned())
         .unwrap_or_else(|| file_name(&uvprojx));
-    let device = find_element(&xml, "Device")
+    let device = find_element(target, "Device")
         .and_then(Element::get_text)
         .map(|value| value.into_owned())
         .or_else(|| find_device(&text))
         .ok_or("无法从 Keil 工程识别 MSPM0 芯片")?;
-    let mut defines = split_list(element_text(&xml, "Define").as_deref());
-    let mut include_paths = split_list(element_text(&xml, "IncludePath").as_deref());
+    let mut defines = split_list(element_text(compiler, "Define").as_deref());
+    let mut include_paths = split_list(element_text(compiler, "IncludePath").as_deref());
     dedup(&mut defines);
     dedup(&mut include_paths);
     let selected_root = if _path.is_dir() {
@@ -2704,7 +2726,6 @@ fn inspect_keil(_path: &Path) -> Result<ProjectInspection, String> {
     // 只拿第一个 <Target>。但文件清单原先从根节点递归收集，会命中**每一个** Target 下的
     // <Groups>——Bootloader + App 这类多 Target 工程，两套源码会被压进同一个 CCS 工程，
     // 链接报重复符号，而且全程没有任何提示。这里把收集范围收窄到同一个 Target。
-    let targets = collect_target_elements(&xml);
     let mut files = Vec::new();
     let mut warnings = Vec::new();
     match targets.first() {
@@ -2727,14 +2748,50 @@ fn inspect_keil(_path: &Path) -> Result<ProjectInspection, String> {
     // 找它们。而 copy_project_sources 只复制清单里的条目，于是转出来的 CCS 工程里一个
     // 头文件都没有，导入后满屏 "could not open source file"，转换本身却报「成功」。
     // CCS 方向的 collect_local_sources 一直是全目录遍历，这里把两个方向对齐。
-    let headers = collect_keil_headers(selected_root, &files)?;
-    if !headers.is_empty() {
+    let headers = collect_keil_headers(selected_root, &files, "")?;
+    files.extend(headers);
+    let project_dir = uvprojx.parent().unwrap_or(selected_root);
+    let allowed_root = project_dir.parent().unwrap_or(project_dir);
+    let canonical_project_dir = project_dir.canonicalize().ok();
+    let canonical_allowed_root = allowed_root.canonicalize().ok();
+    for include_path in &include_paths {
+        let candidate = Path::new(include_path.trim());
+        if candidate.as_os_str().is_empty()
+            || candidate.is_absolute()
+            || include_path.contains(['$', '%'])
+        {
+            continue;
+        }
+        let (Some(project_dir), Some(allowed_root), Ok(header_root)) = (
+            canonical_project_dir.as_deref(),
+            canonical_allowed_root.as_deref(),
+            project_dir.join(candidate).canonicalize(),
+        ) else {
+            continue;
+        };
+        if !header_root.is_dir() || !header_root.starts_with(allowed_root) {
+            continue;
+        }
+        let prefix = if let Ok(relative) = header_root.strip_prefix(project_dir) {
+            relative.to_string_lossy().replace('\\', "/")
+        } else {
+            format!(
+                "../{}",
+                header_root
+                    .strip_prefix(allowed_root)
+                    .unwrap_or(&header_root)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            )
+        };
+        let prefix = (!prefix.is_empty()).then(|| format!("{}/", prefix.trim_end_matches('/')));
+        let headers = collect_keil_headers(&header_root, &files, prefix.as_deref().unwrap_or(""))?;
         files.extend(headers);
     }
     // 工程目录之外的 include 目录（`..\common\inc` 这类共享代码）不会被复制进输出，
     // generate_ccs 也只会为已复制文件的父目录生成 -I，所以这些目录在转换后必然丢失。
     // SDK 自己的 include 由模板负责，不在此列，但两者从路径上分不开，提示里说明一下。
-    let escaping = escaping_include_paths(selected_root, &include_paths);
+    let escaping = escaping_include_paths(project_dir, allowed_root, &include_paths);
     if !escaping.is_empty() {
         warnings.push(format!(
             "以下 include 目录在工程目录之外，未随工程复制，转换后可能需要在 CCS 中手动补充（属于 MSPM0 SDK 的可忽略）：{}",
@@ -2761,10 +2818,13 @@ fn inspect_keil(_path: &Path) -> Result<ProjectInspection, String> {
 
 /// 挑出落在工程目录之外的 include 目录。
 ///
-/// 纯按路径成分判断，不碰文件系统：绝对路径（含盘符、UNC）一律算外部；相对路径逐段
-/// 累加深度，`..` 把深度减到负数就说明爬出了工程根。Keil 的 `$PROJ_DIR$` 这类变量
-/// 展开后仍指向工程内，按普通目录名处理即可，不会误报。
-fn escaping_include_paths(root: &Path, include_paths: &[String]) -> Vec<String> {
+/// 先按路径成分识别绝对路径和 `..`，再用真实路径判断它是否已落在允许复制的一层父目录内。
+/// Keil 的 `$PROJ_DIR$` 这类变量按普通目录名处理，不会误报。
+fn escaping_include_paths(
+    root: &Path,
+    allowed_root: &Path,
+    include_paths: &[String],
+) -> Vec<String> {
     let mut escaping = Vec::new();
     for raw in include_paths {
         let value = raw.trim();
@@ -2794,9 +2854,14 @@ fn escaping_include_paths(root: &Path, include_paths: &[String]) -> Vec<String> 
         if !outside {
             continue;
         }
-        // 指向工程目录内部的绝对路径不算逃逸（用户把工程放在哪都可能写绝对路径）。
-        if let (Ok(resolved), Ok(root)) = (candidate.canonicalize(), root.canonicalize()) {
-            if resolved.starts_with(&root) {
+        // 已被复制范围覆盖的路径不算逃逸；相对路径必须从工程目录解析。
+        let resolved = if candidate.is_absolute() {
+            candidate.canonicalize()
+        } else {
+            root.join(candidate).canonicalize()
+        };
+        if let (Ok(resolved), Ok(allowed_root)) = (resolved, allowed_root.canonicalize()) {
+            if resolved.starts_with(&allowed_root) {
                 continue;
             }
         }
@@ -2811,10 +2876,15 @@ fn escaping_include_paths(root: &Path, include_paths: &[String]) -> Vec<String> 
 /// 只收 `source_type` 认成 `header` 的扩展名，且跳过已经在清单里的路径（Group 里偶尔
 /// 确实会列几个 .h）。跳过的目录与 CCS 方向的 [`collect_local_sources`] 保持一致：
 /// 构建产物目录里的头文件是上一次编译留下的副本，收进来只会和源码打架。
-fn collect_keil_headers(root: &Path, existing: &[ProjectFile]) -> Result<Vec<ProjectFile>, String> {
+fn collect_keil_headers(
+    root: &Path,
+    existing: &[ProjectFile],
+    path_prefix: &str,
+) -> Result<Vec<ProjectFile>, String> {
     fn visit(
         root: &Path,
         current: &Path,
+        path_prefix: &str,
         taken: &mut BTreeSet<String>,
         found: &mut Vec<ProjectFile>,
     ) -> Result<(), String> {
@@ -2830,7 +2900,7 @@ fn collect_keil_headers(root: &Path, existing: &[ProjectFile]) -> Result<Vec<Pro
             };
             if should_descend(&entry, &file_type, LinkPolicy::Follow) {
                 if !SKIPPED_DIRECTORIES.contains(&entry.file_name().to_string_lossy().as_ref()) {
-                    visit(root, &path, taken, found)?;
+                    visit(root, &path, path_prefix, taken, found)?;
                 }
                 continue;
             }
@@ -2842,6 +2912,7 @@ fn collect_keil_headers(root: &Path, existing: &[ProjectFile]) -> Result<Vec<Pro
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
+            let relative = format!("{path_prefix}{relative}");
             // Windows 路径不区分大小写，去重也得跟着不区分，否则同一个头文件会被
             // 收两次、在 CCS 工程里生成两个 <file> 节点。
             if !taken.insert(relative.to_ascii_lowercase()) {
@@ -2863,7 +2934,7 @@ fn collect_keil_headers(root: &Path, existing: &[ProjectFile]) -> Result<Vec<Pro
         .map(|file| file.path.replace('\\', "/").to_ascii_lowercase())
         .collect();
     let mut found = Vec::new();
-    visit(root, root, &mut taken, &mut found)?;
+    visit(root, root, path_prefix, &mut taken, &mut found)?;
     // 目录遍历顺序在不同文件系统上不保证一致，排序让转换结果可复现。
     found.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(found)
@@ -2969,7 +3040,7 @@ fn inspect_projectspec(path: &Path) -> Result<ProjectInspection, String> {
     let projectspec = if path.is_file() {
         path.to_path_buf()
     } else {
-        find_project_file(path, "projectspec", 3)?.ok_or("CCS 工程中未找到 .projectspec")?
+        find_ccs_projectspec(path)?.ok_or("CCS 工程中未找到 .projectspec")?
     };
     let text = fs::read_to_string(&projectspec).map_err(|error| error.to_string())?;
     let xml = Element::parse(text.as_bytes()).map_err(|error| error.to_string())?;
@@ -3318,7 +3389,9 @@ pub fn detect_project(path: &Path) -> Result<ProjectKind, String> {
         (true, false) => return Ok(ProjectKind::Ccs),
         (false, true) => return Ok(ProjectKind::Keil),
         (true, true) => {
-            return Err("目录中同时存在 CCS 和 Keil 工程，请选择更具体的工程子目录".into())
+            return Err(
+                "目录中同时存在 CCS 和 Keil 工程，请手动选择转换方向或更具体的工程子目录".into(),
+            )
         }
         (false, false) => {}
     }
@@ -3547,9 +3620,33 @@ mod tests {
         assert_eq!(detect_project(&keil).unwrap(), ProjectKind::Keil);
 
         let mixed = TempDir::new("mixed");
-        fs::write(mixed.join("demo.projectspec"), "<projectSpec/>").unwrap();
-        fs::write(mixed.join("demo.uvprojx"), "<Project/>").unwrap();
+        fs::create_dir_all(mixed.join("gcc")).unwrap();
+        fs::create_dir_all(mixed.join("ticlang")).unwrap();
+        fs::create_dir_all(mixed.join("keil")).unwrap();
+        fs::write(
+            mixed.join("gcc/demo_gcc.projectspec"),
+            r#"<projectSpec><project name="gcc" device="MSPM0G3507" toolChain="GNU"/></projectSpec>"#,
+        )
+        .unwrap();
+        fs::write(
+            mixed.join("ticlang/demo_ticlang.projectspec"),
+            r#"<projectSpec><project name="ticlang" device="MSPM0G3507" toolChain="TICLANG"/></projectSpec>"#,
+        )
+        .unwrap();
+        fs::write(
+            mixed.join("keil/demo.uvprojx"),
+            r#"<Project><Targets><Target><TargetName>keil</TargetName><TargetOption><TargetCommonOption><Device>MSPM0G3507</Device></TargetCommonOption></TargetOption></Target></Targets></Project>"#,
+        )
+        .unwrap();
         assert!(detect_project(&mixed).is_err());
+
+        let ccs = inspect_project_as(&mixed, Some(ProjectKind::Ccs)).unwrap();
+        assert_eq!(ccs.kind, ProjectKind::Ccs);
+        assert_eq!(ccs.name, "ticlang");
+
+        let keil = inspect_project_as(&mixed, Some(ProjectKind::Keil)).unwrap();
+        assert_eq!(keil.kind, ProjectKind::Keil);
+        assert_eq!(keil.name, "keil");
     }
 
     #[test]
@@ -3614,6 +3711,7 @@ mod tests {
 
         let request = EnvironmentRequest {
             project_path: project.to_string_lossy().into_owned(),
+            project_kind: None,
             sdk_path: sdk.to_string_lossy().into_owned(),
             pack_path: String::new(),
             ccs_path: String::new(),
@@ -4055,6 +4153,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
         let output = root.join("output");
         let report = convert_project(&ConversionRequest {
             project_path: project.to_string_lossy().into_owned(),
+            project_kind: None,
             sdk_path: sdk.to_string_lossy().into_owned(),
             pack_path: String::new(),
             sysconfig_path: String::new(),
@@ -4621,6 +4720,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
         let root = TempDir::new("keil-include-paths");
         let escaping = escaping_include_paths(
             &root,
+            &root,
             &[
                 ".".into(),
                 "inc".into(),
@@ -4759,6 +4859,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
 
         let report = convert_project(&ConversionRequest {
             project_path: project.to_string_lossy().into_owned(),
+            project_kind: None,
             sdk_path: sdk.to_string_lossy().into_owned(),
             pack_path: String::new(),
             sysconfig_path: String::new(),
@@ -4831,6 +4932,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
 
         let report = convert_project(&ConversionRequest {
             project_path: project.to_string_lossy().into_owned(),
+            project_kind: None,
             sdk_path: sdk.to_string_lossy().into_owned(),
             pack_path: String::new(),
             sysconfig_path: String::new(),
@@ -4860,9 +4962,8 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
     }
 
     /// 回归：TI SDK 自带的 Keil 样例是 `<工程根>/keil/x.uvprojx` + `..\empty.c` 这个布局，
-    /// 而本工具在工程根同时存在 keil\ 和 ticlang\ 时会拒绝解析、要求用户选到更具体的
-    /// 子目录——用户被迫选中 keil\，`..\` 就必然越界。边界只锁到 .uvprojx 所在目录的话，
-    /// 官方样例工程一个都转不了（真机跑 SDK 2.10.00.04 的 empty 样例时踩到）。
+    /// 用户既可以直接选择 keil\ 子目录，也可以在混合目录中手动指定 Keil 方向。边界只锁到
+    /// .uvprojx 所在目录的话，官方样例工程一个都转不了（真机跑 SDK 2.10.00.04 的 empty 样例时踩到）。
     #[test]
     fn converts_the_layout_ti_ships_where_sources_live_one_level_above_the_uvprojx() {
         let root = TempDir::new("e2e-ti-layout");
@@ -4870,23 +4971,33 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
         // 工程根放源文件，.uvprojx 单独放在 keil\ 子目录里。
         let family = root.join("empty");
         let keil = family.join("keil");
+        let ticlang = family.join("ticlang");
         fs::create_dir_all(&keil).unwrap();
+        fs::create_dir_all(&ticlang).unwrap();
+        fs::write(
+            ticlang.join("empty.projectspec"),
+            r#"<projectSpec><project name="empty_ccs" device="MSPM0G3507" toolChain="TICLANG"/></projectSpec>"#,
+        )
+        .unwrap();
         fs::write(
             family.join("empty.c"),
             "#include \"cfg.h\"\nint main(void){return 0;}",
         )
         .unwrap();
         fs::write(family.join("cfg.h"), "#pragma once\n").unwrap();
+        fs::create_dir_all(root.join("source")).unwrap();
+        fs::write(root.join("source/secret.h"), "#pragma once\n").unwrap();
         fs::write(
             keil.join("empty_LP_MSPM0G3507_nortos_keil.uvprojx"),
-            r#"<Project><Targets><Target><TargetName>empty</TargetName><TargetOption><TargetCommonOption><Device>MSPM0G3507</Device></TargetCommonOption></TargetOption><Groups><Group><GroupName>App</GroupName><Files><File><FileName>empty.c</FileName><FileType>1</FileType><FilePath>..\empty.c</FilePath></File><File><FileName>cfg.h</FileName><FileType>5</FileType><FilePath>..\cfg.h</FilePath></File></Files></Group></Groups></Target></Targets></Project>"#,
+            r#"<Project><Targets><Target><TargetName>empty</TargetName><TargetOption><TargetCommonOption><Device>MSPM0G3507</Device><IncludePath></IncludePath></TargetCommonOption><TargetArmAds><Cads><VariousControls><IncludePath>..;../../source</IncludePath></VariousControls></Cads></TargetArmAds></TargetOption><Groups><Group><GroupName>App</GroupName><Files><File><FileName>empty.c</FileName><FileType>1</FileType><FilePath>..\empty.c</FilePath></File></Files></Group></Groups></Target></Targets></Project>"#,
         )
         .unwrap();
 
         let output = root.join("output");
         let report = convert_project(&ConversionRequest {
-            // 用户被迫选到 keil\ 这一层。
-            project_path: keil.to_string_lossy().into_owned(),
+            // 在同时存在 CCS 与 Keil 的根目录手动指定 Keil 方向。
+            project_path: family.to_string_lossy().into_owned(),
+            project_kind: Some(ProjectKind::Keil),
             sdk_path: sdk.to_string_lossy().into_owned(),
             pack_path: String::new(),
             sysconfig_path: String::new(),
@@ -4901,10 +5012,24 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
             files.iter().any(|path| path.ends_with("empty.c")),
             "上一层的源文件没被复制：{files:?}"
         );
-        let warnings = report.warnings.join("\n");
         assert!(
-            !warnings.contains("工程目录之外"),
-            "合法的 TI 布局被当成越界：{warnings}"
+            files.iter().any(|path| path.ends_with("cfg.h")),
+            ".uvprojx 未列出的上一层头文件没被补扫：{files:?}"
+        );
+        assert!(
+            !files.iter().any(|path| path.ends_with("secret.h")),
+            "越过一层工程根的头文件不该被复制：{files:?}"
+        );
+        let warnings = report.warnings.join("\n");
+        let include_warning = report
+            .warnings
+            .iter()
+            .find(|warning| warning.contains("include 目录"))
+            .expect("越过一层工程根的 include 路径应有警告");
+        assert_eq!(
+            include_warning.rsplit('：').next(),
+            Some("../../source"),
+            "合法的 .. 不应告警：{warnings}"
         );
     }
 
@@ -4926,6 +5051,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
 
         let error = convert_project(&ConversionRequest {
             project_path: project.to_string_lossy().into_owned(),
+            project_kind: None,
             sdk_path: sdk.to_string_lossy().into_owned(),
             pack_path: String::new(),
             sysconfig_path: String::new(),
@@ -4965,6 +5091,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
 
         let request = |validated: bool| ConversionRequest {
             project_path: project.to_string_lossy().into_owned(),
+            project_kind: None,
             sdk_path: sdk.to_string_lossy().into_owned(),
             pack_path: String::new(),
             sysconfig_path: String::new(),
@@ -4997,6 +5124,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
 
         let error = convert_project(&ConversionRequest {
             project_path: project.to_string_lossy().into_owned(),
+            project_kind: None,
             sdk_path: sdk.to_string_lossy().into_owned(),
             pack_path: String::new(),
             sysconfig_path: String::new(),
@@ -5027,6 +5155,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
         let output = TempDir::new("ccs-to-keil").join("output");
         let report = convert_project(&ConversionRequest {
             project_path: fixture("TI_TOOLBOX_TEST_CCS_PROJECT"),
+            project_kind: None,
             sdk_path: fixture("TI_TOOLBOX_TEST_SDK"),
             pack_path: fixture("TI_TOOLBOX_TEST_PACK"),
             sysconfig_path: String::new(),
@@ -5101,6 +5230,7 @@ void SYSCFG_DL_init(void);"#,
 
         let report = convert_project(&ConversionRequest {
             project_path: input.to_string_lossy().into_owned(),
+            project_kind: None,
             sdk_path: fixture("TI_TOOLBOX_TEST_SDK"),
             pack_path: fixture("TI_TOOLBOX_TEST_PACK"),
             sysconfig_path: sysconfig.to_string_lossy().into_owned(),
@@ -5155,6 +5285,7 @@ void SYSCFG_DL_init(void);"#,
         let output = TempDir::new("keil-to-ccs").join("output");
         let report = convert_project(&ConversionRequest {
             project_path: fixture("TI_TOOLBOX_TEST_KEIL_PROJECT"),
+            project_kind: None,
             sdk_path: fixture("TI_TOOLBOX_TEST_SDK"),
             pack_path: String::new(),
             sysconfig_path: String::new(),

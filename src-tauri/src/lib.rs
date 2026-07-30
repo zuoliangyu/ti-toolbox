@@ -10,7 +10,7 @@ use tauri::{Emitter, Manager};
 use ti_toolbox_core::{
     BuildValidationReport, ConversionReport, ConversionRequest, EnvironmentDiscovery,
     EnvironmentRequest, KeilEnvironmentDiscovery, KeilEnvironmentRequest, KeilSysConfigRequest,
-    KeilSysConfigResult, ProjectInspection,
+    KeilSysConfigResult, ProjectInspection, ProjectKind,
 };
 
 /// 正在运行的构建：operationId -> 取消标志。
@@ -132,9 +132,12 @@ fn open_external_link(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn inspect_project(project_path: String) -> Result<ProjectInspection, String> {
+async fn inspect_project(
+    project_path: String,
+    project_kind: Option<ProjectKind>,
+) -> Result<ProjectInspection, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        ti_toolbox_core::inspect_project(Path::new(&project_path))
+        ti_toolbox_core::inspect_project_as(Path::new(&project_path), project_kind)
     })
     .await
     .map_err(|error| format!("工程解析任务异常结束：{error}"))?
@@ -151,6 +154,7 @@ async fn convert_project(request: ConversionRequest) -> Result<ConversionReport,
 async fn validate_project_build(
     app: tauri::AppHandle,
     project_path: String,
+    project_kind: Option<ProjectKind>,
     ccs_path: String,
     keil_path: String,
     ccs_in_place: bool,
@@ -163,6 +167,7 @@ async fn validate_project_build(
     let result = tauri::async_runtime::spawn_blocking(move || {
         ti_toolbox_core::validate_project_build_with_progress(
             Path::new(&project_path),
+            project_kind,
             Path::new(&ccs_path),
             Path::new(&keil_path),
             ccs_in_place,

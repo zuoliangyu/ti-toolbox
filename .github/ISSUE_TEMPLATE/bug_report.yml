@@ -33,7 +33,7 @@ body:
     attributes:
       label: TI工具箱 版本
       description: 侧边栏顶部或「关于」里能看到。
-      placeholder: v1.0.2
+      placeholder: v1.0.3
     validations:
       required: true
 

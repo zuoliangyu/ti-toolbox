@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProjectKind {
     Ccs,
@@ -53,6 +53,8 @@ pub struct ProjectInspection {
 #[serde(rename_all = "camelCase")]
 pub struct ConversionRequest {
     pub project_path: String,
+    #[serde(default)]
+    pub project_kind: Option<ProjectKind>,
     pub sdk_path: String,
     pub pack_path: String,
     pub sysconfig_path: String,
@@ -96,6 +98,8 @@ pub struct BuildValidationReport {
 #[serde(rename_all = "camelCase")]
 pub struct EnvironmentRequest {
     pub project_path: String,
+    #[serde(default)]
+    pub project_kind: Option<ProjectKind>,
     pub sdk_path: String,
     pub pack_path: String,
     pub ccs_path: String,

@@ -259,6 +259,7 @@ fn keil_environment_and_sysconfig_results_serialize_with_camel_case_keys() {
 fn requests_deserialize_from_the_camel_case_payloads_the_frontend_sends() {
     let request: ConversionRequest = serde_json::from_value(serde_json::json!({
         "projectPath": r"C:\in",
+        "projectKind": "keil",
         "sdkPath": r"C:\ti\sdk",
         "packPath": "",
         "sysconfigPath": "",
@@ -266,10 +267,12 @@ fn requests_deserialize_from_the_camel_case_payloads_the_frontend_sends() {
     }))
     .unwrap();
     assert_eq!(request.project_path, r"C:\in");
+    assert_eq!(request.project_kind, Some(ProjectKind::Keil));
     assert_eq!(request.output_path, r"C:\out");
 
     let request: EnvironmentRequest = serde_json::from_value(serde_json::json!({
         "projectPath": "",
+        "projectKind": "ccs",
         "sdkPath": "",
         "packPath": "",
         "ccsPath": "",
@@ -278,6 +281,7 @@ fn requests_deserialize_from_the_camel_case_payloads_the_frontend_sends() {
         "searchDepth": 2,
     }))
     .unwrap();
+    assert_eq!(request.project_kind, Some(ProjectKind::Ccs));
     assert_eq!(request.search_depth, 2);
 
     let request: KeilEnvironmentRequest = serde_json::from_value(serde_json::json!({

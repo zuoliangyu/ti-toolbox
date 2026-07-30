@@ -80,8 +80,7 @@ cargo test --workspace --locked
 >     └── empty_LP_MSPM0G3507_nortos_keil.uvprojx
 > ```
 >
-> 指到 `empty/` 会报「目录中同时存在 CCS 和 Keil 工程，请选择更具体的工程子目录」——
-> 因为 `ticlang/` 和 `keil/` 都在里面，工具无法判断你要转哪个。
+> 这里仍要指到 `keil/`：自动化测试不会传入界面上的手动方向，指到 `empty/` 时会因同时存在 CCS 和 Keil 工程而拒绝猜测。GUI 中可以先选“Keil → CCS”，再直接选择 `empty/`。
 
 然后：
 

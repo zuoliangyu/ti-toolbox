@@ -3629,7 +3629,7 @@ dependencies = [
 
 [[package]]
 name = "ti-toolbox"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "serde_json",
  "tauri",
@@ -3642,7 +3642,7 @@ dependencies = [
 
 [[package]]
 name = "ti-toolbox-core"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "serde",
  "serde_json",
