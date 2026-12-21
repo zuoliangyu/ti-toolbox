@@ -4,7 +4,7 @@ members = ["converter-core"]
 # 版本号只在这里写一次，converter-core 通过 version.workspace = true 继承。
 # 唯一的另一处是 tauri.conf.json，CI 会校验两者一致（见 .github/workflows/ci.yml）。
 [workspace.package]
-version = "1.0.3"
+version = "1.0.4"
 authors = ["TI Toolbox contributors"]
 edition = "2021"
 license = "MIT"

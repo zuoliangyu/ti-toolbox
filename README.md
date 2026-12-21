@@ -2,7 +2,7 @@
 
 TI工具箱是一款面向 MSPM0 开发者的 Windows 桌面工具，可在 CCS 和 Keil 工程之间双向转换，并自动检测开发环境、验证转换前后的构建结果。它还可以将 TI SysConfig 一键配置到 Keil Tools 菜单。
 
-当前版本：`1.0.3`
+当前版本 `1.0.4`
 
 [下载最新版](https://github.com/zuoliangyu/ti-toolbox/releases/latest) · [查看更新日志](CHANGELOG.md)
 
@@ -89,11 +89,16 @@ CCS → Keil 时，如果工程使用了 SysConfig，请先在 CCS 中构建一�
 
 ## 当前支持范围
 
-目前主要支持普通 NoRTOS DriverLib 工程，已使用以下环境验证：
+主要支持 MSPM0 NoRTOS DriverLib 工程。以下四个样例来自 MSPM0 SDK `2.10.00.04` 的 `LP_MSPM0G3507` 目录。测试环境使用 MSPM0G1X0X_G3X0X_DFP `1.3.1`、CCS 21、Keil µVision 5.43.1 和 SysConfig `1.28.0`。
 
-- MSPM0 SDK `2.10.00.04`
-- MSPM0G1X0X_G3X0X_DFP `1.3.1`
-- MSPM0G3507 工程
+| SDK 样例 | CCS → Keil 构建 | Keil → CCS 严格构建 |
+| --- | --- | --- |
+| SPI 连续 DMA 中断 | 通过 | 通过 |
+| CAN 转 I²C 桥接 | 通过 | 通过 |
+| 高增益自补偿 ADC | 通过 | 通过 |
+| IQMath MathACL | 通过 | 通过 |
+
+本次验证中，8 份目标 HEX 文件都与同一工具链构建的原始样例一致。验证覆盖编译和链接，未在开发板上烧录或测试外设行为。
 
 CCS → Keil 会读取构建目录中的 `device.cmd.genlibs`，为 IQMath 等 TI SDK 库查找对应的 Keil 版本，并保留 MathACL 或 RTS 等变体。所选 SDK 缺少对应库时，转换会提示缺少的文件。
 
@@ -124,7 +129,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-另有几个端到端转换测试需要真实的 MSPM0 SDK 和样例工程，标了 `#[ignore]`，默认不跑。本地怎么跑见 [CONTRIBUTING.md](CONTRIBUTING.md) 的「端到端测试」一节。
+真实工具链回归测试默认跳过。要在本机复测上述四个工程，请按 [CONTRIBUTING.md](CONTRIBUTING.md#四个-sdk-样例的真实构建回归) 配置 SDK、Pack、CCS、Keil、SysConfig 和输出目录。
 
 ## 参与开发
 
