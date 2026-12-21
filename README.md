@@ -49,7 +49,7 @@ TI工具箱是一款面向 MSPM0 开发者的 Windows 桌面工具，可在 CCS 
 1. 打开顶部的“工程互转”。可以直接“选择工程”让工具自动识别；如果同一目录同时包含 CCS 和 Keil 工程，先点“CCS → Keil”或“Keil → CCS”手动指定方向，再选择该目录。
 2. 点击“解析工程”，确认自动检测到的 SDK、Pack、CCS、Keil 和 SysConfig 路径；路径也可直接粘贴或点击“浏览”选择。Keil 常见安装位置为 `D:\Keil_v5`，Pack 常见位置为 `D:\Keil_v5\ARM\Packs\TexasInstruments\MSPM0G1X0X_G3X0X_DFP\1.3.1`。
 3. CCS → Keil 必须先通过“严格构建验证”；Keil → CCS 可按需验证源工程。
-4. 选择一个不存在或内容为空的输出目录，然后开始转换。
+4. 在源工程目录之外选择一个不存在或内容为空的输出目录，然后开始转换。建议将两个工程放在同一级，避免下次解析时混入转换生成的源码。
 5. 如果已安装目标 IDE，工具会在转换完成后继续验证生成的工程。
 
 转换本身不会改动源工程，也不会把结果写入非空目录。构建验证会写源工程的情况有两种，开始前都会弹窗确认：主动选择“原工程直接构建”时，CCS 会更新源工程的 `Debug`、`Release` 和 SysConfig 生成文件；Keil 验证则总是由 UV4 在源工程目录内直接构建，写入 `Objects`、`Listings` 并留下一个构建日志文件。
@@ -75,7 +75,7 @@ CCS → Keil 时，如果工程使用了 SysConfig，请先在 CCS 中构建一�
 2. 确认工具自动检测到的 SDK、Keil 和 SysConfig 路径，未识别时可直接粘贴路径或点击“浏览”选择；Keil 常见安装位置为 `D:\Keil_v5`。
 3. 点击“一键配置 Keil TI 环境”，确认后等待配置完成。
 
-工具会更新 SDK 中的 Keil SysConfig 配置，并写入当前用户的 Keil Tools 菜单。修改 SDK 文件前会创建 `.ti-toolbox.bak` 备份，已有的其他 Keil Tools 项目不会被覆盖。
+工具会更新 SDK 中的 Keil SysConfig 配置，并写入当前用户的 Keil Tools 菜单。修改 SDK 文件前会创建 `.ti-toolbox.bak` 备份，已有的其他 Keil Tools 项目不会被覆盖。切换 SDK 后请重新执行一键配置，即使 SysConfig 版本没变，工具也会更新自己菜单项的工作目录。只有启动命令、工作目录和参数都一致时才复用已有配置。
 
 从 v0.2.1 起，工具统一通过官方 `sysconfig_gui.bat` 启动 SysConfig，并为命令路径添加引号，兼容 SysConfig 1.28.0 和包含空格的安装目录。
 
@@ -84,6 +84,7 @@ CCS → Keil 时，如果工程使用了 SysConfig，请先在 CCS 中构建一�
 - CCS → Keil 转换前必须通过严格构建验证。工具默认复制工程到临时目录，先执行普通 Clean、Full Build，再在链接时保留未使用 section；因此普通编译可能没有 Error，严格验证仍可能发现未定义符号等问题。
 - CCS 构建验证支持 CCS 12 的 `eclipsec.exe` 和 CCS 20/21 的 `ccs-serverc.exe` 命令行入口，并兼容两代 CCS 的临时工作区布局。
 - Keil 验证会调用 `UV4.exe` 在工程目录内直接构建，并结合 UV4 退出码和构建日志判断结果；没有临时副本这一档，开始前会弹窗确认。
+- 构建进程仍在收尾时可以继续取消。UV4 已明确失败且没有写出日志结束标记时，工具会再等约 1 秒读取剩余日志，然后显示失败原因。
 - Keil → CCS 未安装 Keil 时仍可在确认风险后转换；CCS → Keil 未安装 CCS 或严格验证失败时不能转换。
 
 ## 当前支持范围
@@ -94,7 +95,9 @@ CCS → Keil 时，如果工程使用了 SysConfig，请先在 CCS 中构建一�
 - MSPM0G1X0X_G3X0X_DFP `1.3.1`
 - MSPM0G3507 工程
 
-RTOS、Bootloader、自定义安全启动、多 Target Keil 工程、复杂 CCS linked resources、专用预编译库或自定义构建步骤可能需要手动调整转换结果。
+CCS → Keil 会读取构建目录中的 `device.cmd.genlibs`，为 IQMath 等 TI SDK 库查找对应的 Keil 版本，并保留 MathACL 或 RTS 等变体。所选 SDK 缺少对应库时，转换会提示缺少的文件。
+
+RTOS、Bootloader、自定义安全启动、多 Target Keil 工程、复杂 CCS linked resources、清单未列出的专用预编译库或自定义构建步骤可能需要手动调整转换结果。
 
 ## 从源码运行
 

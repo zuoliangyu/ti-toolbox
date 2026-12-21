@@ -269,6 +269,24 @@ fn requests_deserialize_from_the_camel_case_payloads_the_frontend_sends() {
     assert_eq!(request.project_path, r"C:\in");
     assert_eq!(request.project_kind, Some(ProjectKind::Keil));
     assert_eq!(request.output_path, r"C:\out");
+    assert_eq!(request.validated_project_path, None);
+
+    let verified: ConversionRequest = serde_json::from_value(serde_json::json!({
+        "projectPath": r"C:\original",
+        "validatedProjectPath": r"C:\validated",
+        "projectKind": "ccs",
+        "sourceValidated": true,
+        "sdkPath": r"C:\ti\sdk",
+        "packPath": "",
+        "sysconfigPath": "",
+        "outputPath": r"C:\out",
+    }))
+    .unwrap();
+    assert_eq!(verified.project_path, r"C:\original");
+    assert_eq!(
+        verified.validated_project_path.as_deref(),
+        Some(r"C:\validated")
+    );
 
     let request: EnvironmentRequest = serde_json::from_value(serde_json::json!({
         "projectPath": "",
@@ -354,7 +372,7 @@ fn cleanup_validation_copy_refuses_directories_it_did_not_create() {
 
     assert!(
         cleanup_validation_copy(&root).is_err(),
-        "不带 ti-toolbox-ccs-validation- 前缀的目录不应当被删除"
+        "不符合验证目录命名规则的目录不应当被删除"
     );
     assert!(keeper.is_file(), "误删了不属于本工具的目录");
 

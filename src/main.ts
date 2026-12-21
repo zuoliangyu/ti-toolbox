@@ -218,7 +218,7 @@ app.innerHTML = `
 
           <section class="workflow-section" id="output-step" data-state="idle">
             <header class="section-title">
-              <div><h2>设置输出目录</h2><p>只允许使用空目录</p></div>
+              <div><h2>设置输出目录</h2><p>请选择源工程之外的空目录</p></div>
             </header>
             <label>
               <span>目标工程目录</span>
@@ -412,7 +412,7 @@ const savedMode = setting("mode", "convert");
 let appMode: AppMode = savedMode === "setup" ? "setup" : "convert";
 let sourceValidatedPath = "";
 let sourceValidationFailed = false;
-let conversionProjectPath = "";
+let validatedProjectPath: string | null = null;
 let sourceCleanupPath: string | null = null;
 /// 实时日志只接收这个 id 的 chunk。构建结束后**不清空**——见 build-log 的监听。
 let logOperation = "";
@@ -657,16 +657,6 @@ packDownloadButton.addEventListener("click", openPackDownload);
 validateSourceButton.addEventListener("click", exclusive(validateSourceProject));
 ccsBuildMode.addEventListener("change", exclusive(discardSourceValidation));
 convertButton.addEventListener("click", exclusive(convertProject));
-setWorkspacePanelWidth(workspaceHeader.getBoundingClientRect().width);
-// 启动序列也走同一把锁：界面一出来用户就点一下，否则会和初始的环境检测撞上。
-// 但更新检查必须留在锁外——它要连 GitHub，网络不通时 check() 会卡几十秒到几分钟，
-// 而 exclusive 命中 running 时是直接 return（不排队、不提示），非手动路径的
-// checkForUpdates 又不调 setBusy。放锁里的话，这段时间用户点「选择工程 / 解析 /
-// 自动检测 / 开始转换」全部毫无反应，按钮连灰都不灰，看上去就是程序卡死了。
-exclusive(async () => {
-  await setMode(appMode);
-})();
-void checkForUpdates();
 
 /// 把一个会改状态的动作包成「同一时刻只跑一个」。
 ///
@@ -1142,7 +1132,7 @@ async function validateSourceProject(): Promise<void> {
     renderBuildReport(inspectionView, report);
     sourceValidatedPath = report.success ? projectInput.value : "";
     sourceValidationFailed = !report.success;
-    conversionProjectPath = report.validatedProjectPath ?? projectInput.value;
+    validatedProjectPath = report.validatedProjectPath;
     sourceCleanupPath = report.cleanupPath;
     markStep("project", report.success ? "ready" : "error");
     showStatus(
@@ -1157,7 +1147,7 @@ async function validateSourceProject(): Promise<void> {
   } catch (error) {
     sourceValidatedPath = "";
     sourceValidationFailed = false;
-    conversionProjectPath = "";
+    validatedProjectPath = null;
     sourceCleanupPath = null;
     // 取消不是失败：临时副本已由后端的 ScopedDir 在退出时删掉，界面只要退回未验证状态。
     if (isCancellation(error)) {
@@ -1199,7 +1189,8 @@ async function convertProject(): Promise<void> {
   try {
     const report = await invoke<ConversionReport>("convert_project", {
       request: {
-        projectPath: conversionProjectPath || projectInput.value,
+        projectPath: projectInput.value,
+        validatedProjectPath,
         projectKind: inspection.kind,
         sdkPath: sdkInput.value,
         packPath: packInput.value,
@@ -1439,7 +1430,7 @@ async function discardSourceValidation(): Promise<void> {
   if (sourceCleanupPath) await cleanupValidationCopy(sourceCleanupPath);
   sourceValidatedPath = "";
   sourceValidationFailed = false;
-  conversionProjectPath = "";
+  validatedProjectPath = null;
   sourceCleanupPath = null;
   updateActionState();
 }
@@ -1553,4 +1544,9 @@ function setting(key: string, fallback = ""): string {
 function saveSetting(key: string, value: string): void {
   localStorage.setItem(`ti-toolbox.${key}`, value);
 }
+
+// 面板和日志的模块级状态都初始化后再启动。更新查询单独运行，避免网络等待占用操作锁。
+setWorkspacePanelWidth(workspaceHeader.getBoundingClientRect().width);
+exclusive(() => setMode(appMode))();
+void checkForUpdates();
 

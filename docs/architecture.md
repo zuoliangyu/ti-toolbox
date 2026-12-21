@@ -23,7 +23,8 @@ src-tauri/converter-core/src/lib.rs   领域逻辑：解析、转换、构建验
 3. `validate_project_build` —— **严格构建验证**。先把工程复制到 `%TEMP%` 下的临时目录，用 CCS 的 `eclipsec.exe`（CCS 12）或 `ccs-serverc.exe`（CCS 20/21）导入并做一次 Clean + Full Build；通过之后，再用 `gmake` 带 `--unused_section_elimination=off` 重链一次。
 
    重链这一步是这个工具存在的理由之一：CCS 默认会把没人引用的 section 整段丢掉，于是工程里明明有未定义符号，普通编译也能过；而转换到 Keil 之后链接器行为不同，问题才暴露出来。保留未使用 section 重链一次，就能在转换之前把这类问题逼出来。**所以 CCS → Keil 必须先过严格验证才允许转换**，这是业务规则，不是 UI 上的建议。
-4. `convert_project` —— 按目标 IDE 生成工程文件，源工程只读不写。
+4. `convert_project` 按目标 IDE 生成工程文件。请求的 `projectPath` 始终指向原工程，`validatedProjectPath` 可选，仅在使用已验证的 CCS 副本时传入副本路径。转换优先从副本读文件，创建输出目录之前会检查输出位置，禁止写入原工程或验证副本内部。
+   生成 Keil 工程时，保留模板的 DriverLib，并读取与严格重链接相同的构建目录下的 `device.cmd.genlibs`。对于清单中的 `ti/…/lib/ticlang/…/*.a`，在所选 SDK 的 `source` 下按 `lib/keil` 查找相同变体，逐个引用并去重。清单缺失时沿用模板。
 5. 再来一次 `validate_project_build`，这次验证生成出来的工程。
 
 Keil → CCS 少一步：Keil 没有对应的「保留未使用 section」问题，源工程验证是可选的，用户确认风险后可以跳过。
@@ -45,14 +46,14 @@ Keil → CCS 少一步：Keil 没有对应的「保留未使用 section」问题
 
 ### 二、临时验证目录的所有权会转手
 
-CCS 严格验证会在 `%TEMP%` 下建一个 `ti-toolbox-ccs-validation-*` 目录，动辄几百 MB。它由 `ScopedDir` 持有，**默认在 Drop 时删掉**——中途 `?` 早退、panic、被取消，都会清干净。
+CCS 严格验证会在 `%TEMP%` 下创建 `tt-ccs-<16 位十六进制 ID>` 目录。CCS 在输出路径中重复使用工程名，因此元数据和工作区的子目录分别缩写为 `m` 和 `w`，给链接器留出路径长度。目录由 `ScopedDir` 持有，默认在 Drop 时删除。
 
 只有一种情况例外：**严格验证通过，且工程是拷进临时目录跑的**。这时目录里躺着的是已验证的工程，转换要拿它当输入，于是 `ScopedDir::keep()` 放弃所有权，路径经 `cleanup_path` 交给前端。从这一刻起：
 
 - 前端有责任最终调 `cleanup_validation_copy` 把它删掉。`src/main.ts` 的 `discardSourceValidation()` 是唯一的出口，每次新验证开始前、每次转换收尾时都要走它——`sourceCleanupPath` 一旦被新路径覆盖，旧目录就再没人认领了。
-- `cleanup_validation_copy` 不接受任意路径：它 canonicalize 之后要求目标既在 `%TEMP%` 下，名字又以 `ti-toolbox-ccs-validation-` 开头，否则拒绝。这是防止前端传错路径把用户的目录删掉。
+- `cleanup_validation_copy` 解析真实路径后只接受 `%TEMP%` 的直接子目录，目录名必须符合上述格式或旧版 `ti-toolbox-ccs-validation-<十进制 ID>`。过期清理使用同一命名规则。
 
-作为兜底，每次开始新的 CCS 验证前会扫一遍 `%TEMP%`，删掉一天以前的同前缀残留（上次运行被强杀时留下的）。阈值取一天是为了不误删正在用的目录。
+清理命令在 `spawn_blocking` 中递归删除文件，前端等待清理完成，窗口主线程仍能处理消息。作为兜底，每次开始新的 CCS 验证前会扫一遍 `%TEMP%`，删掉一天以前的同前缀残留（上次运行被强杀时留下的）。阈值取一天是为了不误删正在用的目录。
 
 ## 其他值得知道的
 

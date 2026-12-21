@@ -195,8 +195,12 @@ fn cancel_build(registry: tauri::State<'_, BuildRegistry>, operation_id: String)
 }
 
 #[tauri::command]
-fn cleanup_validation_copy(path: String) -> Result<(), String> {
-    ti_toolbox_core::cleanup_validation_copy(Path::new(&path))
+async fn cleanup_validation_copy(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        ti_toolbox_core::cleanup_validation_copy(Path::new(&path))
+    })
+    .await
+    .map_err(|error| format!("清理临时验证目录任务异常结束：{error}"))?
 }
 
 /// 判断当前这份程序是不是从便携版 zip 里解出来直接跑的。

@@ -52,7 +52,10 @@ pub struct ProjectInspection {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversionRequest {
+    /// 用户选择的原工程，始终用于检查输出位置。
     pub project_path: String,
+    /// CCS 临时验证通过时，从副本读取已验证的源码及构建产物。
+    pub validated_project_path: Option<String>,
     #[serde(default)]
     pub project_kind: Option<ProjectKind>,
     pub sdk_path: String,

@@ -91,12 +91,26 @@ $env:TI_TOOLBOX_TEST_CCS_PROJECT = "D:\projects\empty_MSPM0G3507_nortos_ticlang"
 $env:TI_TOOLBOX_TEST_KEIL_PROJECT = "D:\projects\empty_LP_MSPM0G3507_nortos\keil"
 
 cd src-tauri
-cargo test --workspace --locked -- --ignored
+cargo test -p ti-toolbox-core --lib --locked -- --ignored
 ```
 
 少设一个变量，测试会直接 panic 并告诉你缺哪个，不会静默跳过。
 
 CCS → Keil 的用例需要工程里已经有 `ti_msp_dl_config.c` / `.h`（也就是先在 CCS 里构建过一次），否则转换会按预期停下来报缺生成文件。
+
+### 四个 SDK 样例的真实构建回归
+
+在 `src-tauri` 下运行。沿用上面的 `TI_TOOLBOX_TEST_SDK` 和 `TI_TOOLBOX_TEST_PACK`，无需指定两个样例工程变量。测试会启动本机 CCS 和 Keil，默认跳过。每次用新的输出目录，串行运行以免多个 UV4 进程争用构建资源。
+
+```powershell
+$env:TI_TOOLBOX_TEST_CCS = "D:\ti\ccs2100\ccs"
+$env:TI_TOOLBOX_TEST_KEIL = "D:\Keil_v5"
+$env:TI_TOOLBOX_TEST_SYSCONFIG = "D:\ti\ccs2100\ccs\utils\sysconfig_1.28.0"
+$env:TI_TOOLBOX_TEST_OUTPUT = (New-Item -ItemType Directory -Path (Join-Path $env:TEMP ("ti4-" + [guid]::NewGuid().ToString("N").Substring(0,6)))).FullName
+cargo test -p ti-toolbox-core --locked --test sdk_regression -- --ignored --test-threads=1
+```
+
+测试复制 LP_MSPM0G3507 的 SPI 连续 DMA 中断、CAN 转 I²C 桥接、高增益 ADC、IQMath MathACL 四个样例。每个样例先严格验证 CCS 工程，再转换并构建 Keil 目标。反向从 SDK 的 Keil 工程副本转换，严格验证生成的 CCS 目标。输出目录保留构建日志、转换工程和 CCS 的 `.out` 文件，方便核对。测试不烧录开发板。
 
 ## 提代码
 

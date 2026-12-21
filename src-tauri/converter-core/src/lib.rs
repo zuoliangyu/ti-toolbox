@@ -569,7 +569,8 @@ pub fn configure_keil_sysconfig(
         .ok_or("未找到 Keil 用户配置；请先启动一次 Keil µVision，再重新执行一键配置")?;
     let registry = query_registry_key(&key)?;
     let (slot, equivalent) =
-        choose_keil_tool_slot(&registry, &command).ok_or("Keil Tools 菜单没有可用配置槽位")?;
+        choose_keil_tool_slot(&registry, &command, &working_directory, &arguments)
+            .ok_or("Keil Tools 菜单没有可用配置槽位")?;
     let (updated_files, backup_files) =
         update_sdk_keil_sysconfig_files(sdk, &sdk_version, &sysconfig)?;
     if equivalent {
@@ -725,56 +726,67 @@ fn keil_tool_registry_key() -> Option<String> {
         .map(|parent| format!(r"{parent}\ToolM"))
 }
 
-fn choose_keil_tool_slot(registry: &str, command: &str) -> Option<(u8, bool)> {
-    let mut occupied = BTreeSet::new();
-    let mut own_slot = None;
-    let expected = normalize_registry_command(command);
+fn choose_keil_tool_slot(
+    registry: &str,
+    command: &str,
+    working_directory: &str,
+    arguments: &str,
+) -> Option<(u8, bool)> {
+    #[derive(Default)]
+    struct Tool<'a> {
+        title: &'a str,
+        command: &'a str,
+        directory: &'a str,
+        arguments: &'a str,
+    }
+
+    // reg query 不保证同一槽位的各项连续出现。即使只剩 Mfg 也要视为已占用。
+    let mut slots = BTreeMap::<u8, Tool>::new();
     for line in registry.lines() {
-        let line = line.trim();
-        let Some((name, value)) = parse_registry_string_line(line) else {
-            if let Some(name) = line.split_whitespace().next() {
-                if let Some(slot) = tool_value_slot(name) {
-                    occupied.insert(slot);
-                }
-            }
+        let Some(name) = line.split_whitespace().next() else {
             continue;
         };
-        let Some(slot) = tool_value_slot(name) else {
+        let Some((field, slot)) = tool_value_slot(name) else {
             continue;
         };
-        occupied.insert(slot);
-        if name.starts_with("Mex") && normalize_registry_command(value) == expected {
-            return Some((slot, true));
-        }
-        if name.starts_with("Mtx") && value.starts_with("TI工具箱 SysConfig") {
-            own_slot = Some(slot);
+        let tool = slots.entry(slot).or_default();
+        let Some((_, value)) = line.split_once("REG_SZ") else {
+            continue;
+        };
+        match field {
+            "Mtx" => tool.title = value.trim(),
+            "Mex" => tool.command = value.trim(),
+            "Mid" => tool.directory = value.trim(),
+            "Mag" => tool.arguments = value.trim(),
+            _ => {}
         }
     }
-    own_slot.map(|slot| (slot, false)).or_else(|| {
-        (0..=u8::MAX)
-            .find(|slot| !occupied.contains(slot))
-            .map(|slot| (slot, false))
-    })
+
+    // 参数中的 .metadata\product.json 相对于工作目录解析，切换 SDK 时必须更新 Mid。
+    let equivalent = |tool: &Tool| {
+        tool.command.eq_ignore_ascii_case(command)
+            && tool.directory.eq_ignore_ascii_case(working_directory)
+            && tool.arguments == arguments
+    };
+    if let Some((&slot, tool)) = slots.iter().find(|(_, tool)| {
+        tool.title == "TI工具箱 SysConfig" || tool.title.starts_with("TI工具箱 SysConfig - SDK ")
+    }) {
+        return Some((slot, equivalent(tool)));
+    }
+    if let Some((&slot, _)) = slots.iter().find(|(_, tool)| equivalent(tool)) {
+        return Some((slot, true));
+    }
+    (0..=u8::MAX)
+        .find(|slot| !slots.contains_key(slot))
+        .map(|slot| (slot, false))
 }
 
-fn parse_registry_string_line(line: &str) -> Option<(&str, &str)> {
-    let (name, rest) = line.split_once("REG_SZ")?;
-    Some((name.trim(), rest.trim()))
-}
-
-fn tool_value_slot(name: &str) -> Option<u8> {
-    ["Mfg", "Mtx", "Mid", "Mex", "Mag"]
+fn tool_value_slot(name: &str) -> Option<(&'static str, u8)> {
+    let prefix = name.get(..3)?;
+    let field = ["Mfg", "Mtx", "Mid", "Mex", "Mag"]
         .into_iter()
-        .find_map(|prefix| name.strip_prefix(prefix)?.parse().ok())
-}
-
-fn normalize_registry_command(value: &str) -> String {
-    value
-        .replace('"', "")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase()
+        .find(|field| field.eq_ignore_ascii_case(prefix))?;
+    Some((field, name[3..].parse().ok()?))
 }
 
 /// Keil Tools 菜单的一个槽位由 5 个值共同描述：写到一半失败会在菜单里留下一个
@@ -977,11 +989,7 @@ pub fn cleanup_validation_copy(path: &Path) -> Result<(), String> {
         .canonicalize()
         .map_err(|error| error.to_string())?;
     let path = path.canonicalize().map_err(|error| error.to_string())?;
-    let valid_name = path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .is_some_and(|value| value.starts_with("ti-toolbox-ccs-validation-"));
-    if !path.starts_with(&temp) || !valid_name {
+    if path.parent() != Some(temp.as_path()) || !is_validation_dir(&path) {
         return Err("拒绝清理非 TI工具箱 临时验证目录".into());
     }
     fs::remove_dir_all(path).map_err(|error| format!("无法清理临时验证目录：{error}"))
@@ -1016,10 +1024,10 @@ fn validate_ccs_build(
         .flatten();
     let import_location = projectspec.as_deref().unwrap_or(project_root);
     sweep_stale_validation_dirs();
-    let mut temp = ScopedDir::create(unique_temp_dir("ccs-validation"))?;
+    let mut temp = ScopedDir::create(validation_dir())?;
     let temp_path = temp.path().to_path_buf();
-    let metadata = temp_path.join("metadata");
-    let workspace = temp_path.join("workspace");
+    let metadata = temp_path.join(CCS_METADATA);
+    let workspace = temp_path.join(CCS_WORKSPACE);
     fs::create_dir_all(&metadata)
         .map_err(|error| format!("无法创建 CCS 元数据目录 {}：{error}", metadata.display()))?;
     fs::create_dir_all(&workspace)
@@ -1303,105 +1311,138 @@ fn validate_keil_build(
     // UV4 只往 -o 指定的文件里写日志，没有 stdout 可流。原先用 `.status()` 阻塞等它跑完，
     // 于是（一）整个构建期间前端一行日志都看不到，跑完才一次性刷出来；
     // （二）阻塞在 wait 上，取消按钮按下去也没人理。改成 spawn + 轮询日志文件两者都解决。
-    let mut child = console_command(&uv4)
+    let child = console_command(&uv4)
         .arg("-b")
         .arg(&project)
         .arg("-o")
         .arg(&log_path)
         .spawn()
         .map_err(|error| format!("无法启动 Keil：{error}"))?;
+    monitor_keil_build(child, &log_path, context)
+}
 
-    // UV4 退出之后日志还可能在刷盘，所以这个超时从「进程已退出」那一刻才开始算；
-    // 从 spawn 就开始计时会把一次正常的、超过两分钟的大工程构建直接判成超时。
-    // UV4 的日志文件按控制台代码页写出，中文 Windows 上是 CP936。增量按字节偏移走，
-    // 但每次只取到最后一个换行为止，多字节序列不会被从中间切断。
+fn monitor_keil_build(
+    mut child: std::process::Child,
+    log_path: &Path,
+    context: &mut BuildContext<'_>,
+) -> Result<BuildValidationReport, String> {
+    let mut log = KeilBuildLog::default();
     let mut deadline = None;
     let mut exit_status = None;
-    let mut emitted_bytes = 0usize;
     let mut idle_since = Instant::now();
-    let mut hung = false;
-    // 增量累积，不每轮重解码全文。
-    let mut log = String::new();
-    let log = loop {
+    loop {
         if context.cancelled() {
-            kill_process_tree(&mut child);
+            if exit_status.is_none() {
+                kill_process_tree(&mut child);
+            }
             return Err(BUILD_CANCELLED.into());
         }
         if exit_status.is_none() {
             exit_status = child
                 .try_wait()
                 .map_err(|error| format!("无法获取 Keil 构建进程状态：{error}"))?;
-            if exit_status.is_some() {
-                deadline = Some(Instant::now() + Duration::from_secs(120));
+            if let Some(status) = exit_status {
+                deadline = Some(Instant::now() + keil_log_grace(status.code()));
             }
         }
-        if let Ok(bytes) = fs::read(&log_path) {
-            // 日志被截断或重建（不该发生，但别因此错位）时从头来过。
-            if bytes.len() < emitted_bytes {
-                emitted_bytes = 0;
-                log.clear();
-            }
-            // 只取「新增部分里最后一个换行为止」的字节：按行切绝不会把一个多字节字符
-            // 从中间截断，这和 run_streaming_command 用的是同一个论证。剩下的半行留到
-            // 下一轮，反正 200ms 后就补上了。
-            if let Some(offset) = bytes[emitted_bytes..]
-                .iter()
-                .rposition(|byte| *byte == b'\n')
-            {
-                let end = emitted_bytes + offset + 1;
-                let chunk = decode_console_bytes(&bytes[emitted_bytes..end]);
-                context.emit(&chunk);
-                // 结束标记独占一行，一定完整落在某个 chunk 里，所以只扫新增的这段。
-                let finished = chunk.contains("Build Time Elapsed:");
-                log.push_str(&chunk);
-                emitted_bytes = end;
-                idle_since = Instant::now();
-                if finished {
-                    break log;
-                }
-            }
+
+        // UV4 可能尚未创建日志或短暂锁定文件，下轮从同一偏移重试。
+        if log.poll(log_path, context).unwrap_or(false) {
+            idle_since = Instant::now();
         }
-        // 进程已经退出、收尾宽限期也过了。UV4 的早退型失败（工程打不开、设备库缺失、
-        // 许可证不可用，退出码 11/12/15）只会往日志里写一行 `*** error`，永远等不到
-        // "Build Time Elapsed:"。原先在这里返回 Err，把已经读到的日志和退出码一起丢掉，
-        // 用户只看到一句「超时」；下面那段真正的退出码 + 日志判定根本不可达。
-        // 改成带着现有日志跳出，让它去给出真正的结论。
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            break log;
-        }
-        // 进程始终不退出、日志也长时间不再增长：UV4 卡住了（例如弹了个不可见的模态框）。
-        // 原先这种情况下 deadline 永远是 None，整个循环除了取消没有任何出口。
-        if exit_status.is_none() && idle_since.elapsed() >= IDLE_TIMEOUT {
+        // 结束标记可能比进程退出早。继续轮询才能响应取消和空闲超时。
+        if let Some(deadline) = deadline {
+            if log.finished || Instant::now() >= deadline {
+                break;
+            }
+        } else if idle_since.elapsed() >= IDLE_TIMEOUT {
             kill_process_tree(&mut child);
-            hung = true;
-            break log;
+            break;
         }
-        thread::sleep(Duration::from_millis(200));
-    };
-    // 日志写完了但进程可能还差最后一步收尾，这里的等待是有界的。
-    let status = match exit_status {
-        Some(status) => status,
-        None => child
-            .wait()
-            .map_err(|error| format!("等待 Keil 构建进程结束失败：{error}"))?,
-    };
+        thread::sleep(POLL_INTERVAL);
+    }
+    let hung = exit_status.is_none();
+    let code = exit_status.and_then(|status| status.code());
+    let log = log.finish(context);
     // UV4 -b 的退出码：0 = 没有错误也没有警告，1 = 只有警告，>= 2 一律代表出错
     // （2 错误、3 致命错误、11/12/15 打不开工程或设备库等）。
     // 日志里的 " - 0 Error(s)," 只说明「某个 target 的汇总行报了 0 个错误」，
     // 许可证不可用、工程打不开这类问题压根不会写成那种形状，所以两边都要看。
-    let success = !hung && status.code().is_some_and(|code| code <= 1) && keil_log_succeeded(&log);
+    let success = matches!(code, Some(0 | 1)) && keil_log_succeeded(&log);
     Ok(BuildValidationReport {
         success,
         summary: if success {
             "Keil 构建通过".into()
         } else {
-            keil_failure_summary(hung, status.code(), &log)
+            keil_failure_summary(hung, code, &log)
         },
         log,
         log_path: Some(log_path.to_string_lossy().into_owned()),
         validated_project_path: None,
         cleanup_path: None,
     })
+}
+
+// UV4 正常退出后允许日志延迟落盘。明确失败时常常没有结束标记，只短暂补读诊断。
+fn keil_log_grace(code: Option<i32>) -> Duration {
+    match code {
+        Some(0 | 1) => Duration::from_secs(120),
+        _ => Duration::from_secs(1),
+    }
+}
+
+#[derive(Default)]
+struct KeilBuildLog {
+    offset: u64,
+    pending: Vec<u8>,
+    text: String,
+    finished: bool,
+}
+
+impl KeilBuildLog {
+    fn poll(&mut self, path: &Path, context: &mut BuildContext<'_>) -> std::io::Result<bool> {
+        use std::io::{Seek, SeekFrom};
+
+        let mut file = File::open(path)?;
+        let len = file.metadata()?.len();
+        if len < self.offset {
+            // 日志被截断时，旧日志的半行和结束标记也必须丢掉。
+            *self = Self::default();
+        }
+        if len == self.offset {
+            return Ok(false);
+        }
+        file.seek(SeekFrom::Start(self.offset))?;
+        let mut bytes = Vec::new();
+        file.take(len - self.offset).read_to_end(&mut bytes)?;
+        self.offset += bytes.len() as u64;
+
+        // CP936 等多字节字符可能横跨两次读取，只解码完整行。
+        if let Some(last) = bytes.iter().rposition(|byte| *byte == b'\n') {
+            self.pending.extend_from_slice(&bytes[..=last]);
+            self.flush(context);
+            self.pending.extend_from_slice(&bytes[last + 1..]);
+        } else {
+            self.pending.extend_from_slice(&bytes);
+        }
+        self.finished |= self.pending.starts_with(b"Build Time Elapsed:");
+        Ok(!bytes.is_empty())
+    }
+
+    fn flush(&mut self, context: &mut BuildContext<'_>) {
+        if !self.pending.is_empty() {
+            let chunk = decode_console_bytes(&self.pending);
+            self.finished |= chunk.contains("Build Time Elapsed:");
+            context.emit(&chunk);
+            self.text.push_str(&chunk);
+            self.pending.clear();
+        }
+    }
+
+    fn finish(mut self, context: &mut BuildContext<'_>) -> String {
+        self.flush(context);
+        self.text
+    }
 }
 
 fn keil_log_succeeded(log: &str) -> bool {
@@ -1411,6 +1452,7 @@ fn keil_log_succeeded(log: &str) -> bool {
 /// 工具链安静这么久就认为它挂了。UV4 的日志轮询和 `run_streaming_command` 共用
 /// 同一个值——本来就是同一条策略，分成两份只会改一处漏一处。
 const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+const POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 /// 收集工程源文件时跳过的目录。
 ///
@@ -1444,14 +1486,14 @@ fn keil_failure_summary(hung: bool, code: Option<i32>, log: &str) -> String {
         Some(code @ (11 | 12 | 15)) => format!(
             "Keil 无法打开工程或缺少设备支持包（UV4 退出码 {code}）：请确认已安装对应的 DFP，并能在 Keil 中手动打开该工程"
         ),
-        Some(code) if code > 1 => {
+        Some(code) if !matches!(code, 0 | 1) => {
             if keil_log_succeeded(log) {
                 format!("Keil 报告 0 个错误，但 UV4 以退出码 {code} 结束")
             } else {
                 format!("Keil 构建失败：UV4 退出码 {code}")
             }
         }
-        // 退出码 <= 1 却走到这里，只可能是日志里没有 " - 0 Error(s)," 汇总行。
+        // 退出码为 0 或 1 却走到这里，只可能是日志里没有 " - 0 Error(s)," 汇总行。
         Some(_) => "Keil 构建失败：日志中没有成功汇总行".into(),
         None => "Keil 构建进程被外部信号终止".into(),
     }
@@ -1562,12 +1604,32 @@ fn find_imported_ccs_project(
         .ok_or_else(|| format!("CCS 导入成功，但未找到临时工程：{project_name}"))
 }
 
-fn unique_temp_dir(name: &str) -> PathBuf {
-    let id = SystemTime::now()
+// CCS 把工程名同时用在工作区子目录和 .out 文件名中，长样例名容易触发 #10296。
+const VALIDATION_PREFIX: &str = "tt-ccs-";
+const CCS_METADATA: &str = "m";
+const CCS_WORKSPACE: &str = "w";
+
+fn temp_id() -> u64 {
+    SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|value| value.as_nanos())
-        .unwrap_or_default();
-    std::env::temp_dir().join(format!("ti-toolbox-{name}-{id}"))
+        .map(|value| value.as_nanos() as u64)
+        .unwrap_or_default()
+}
+
+fn validation_dir() -> PathBuf {
+    let id = temp_id();
+    std::env::temp_dir().join(format!("{VALIDATION_PREFIX}{id:016x}"))
+}
+
+fn is_validation_dir(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+        return false;
+    };
+    name.strip_prefix(VALIDATION_PREFIX)
+        .is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        || name
+            .strip_prefix("ti-toolbox-ccs-validation-")
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// 构建校验和转换用的中间目录动辄几百 MB。原先只在正常返回的路径上删，
@@ -1580,7 +1642,8 @@ struct ScopedDir {
 
 impl ScopedDir {
     fn create(path: PathBuf) -> Result<Self, String> {
-        fs::create_dir_all(&path)
+        // 不接管同名的已有目录，否则 Drop 可能误删其他任务的文件。
+        fs::create_dir(&path)
             .map_err(|error| format!("无法创建目录 {}：{error}", path.display()))?;
         Ok(Self { path, keep: false })
     }
@@ -1606,18 +1669,13 @@ impl Drop for ScopedDir {
 /// 不会有人来收。每次开始新的 CCS 校验前扫一遍 %TEMP%，把一天以前的同前缀目录删掉。
 /// 阈值取一天：正常流程里前端在几分钟内就会清理，不会误删还在用的目录。
 fn sweep_stale_validation_dirs() {
-    const PREFIX: &str = "ti-toolbox-ccs-validation-";
     const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
     let Ok(entries) = fs::read_dir(std::env::temp_dir()) else {
         return;
     };
     for entry in entries.filter_map(Result::ok) {
-        if !entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.starts_with(PREFIX))
-        {
+        if !is_validation_dir(&entry.path()) || !entry.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
         let age = entry
@@ -1680,8 +1738,6 @@ fn run_streaming_command(
     // 也正常），连续这么久一个字节都没有才判定卡死并杀掉子进程。
     // 取消是用户点一下按钮就该有反应的事，所以按这个间隔醒来查一次，而不是一觉睡到
     // IDLE_TIMEOUT——否则一个安静的构建最长要十分钟后才发现自己已经被取消了。
-    const POLL_INTERVAL: Duration = Duration::from_millis(200);
-
     let mut log = String::new();
     let mut idle_since = Instant::now();
     loop {
@@ -1703,24 +1759,32 @@ fn run_streaming_command(
                 log.push_str(&chunk);
                 idle_since = Instant::now();
             }
-            // 两个转发线程都退出了，说明 stdout/stderr 都已经关闭。
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) if idle_since.elapsed() >= IDLE_TIMEOUT => {
-                kill_process_tree(&mut child);
-                return Err(format!(
-                    "构建进程已经 {} 分钟没有任何输出，判定为卡死并已强制结束",
-                    IDLE_TIMEOUT.as_secs() / 60
-                ));
+            // 关闭输出管道不等于进程已退出。断开后 recv_timeout 会立即返回，需主动休眠。
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+                    return Ok(CommandResult { status, log });
+                }
+                thread::sleep(POLL_INTERVAL);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
+        if idle_since.elapsed() >= IDLE_TIMEOUT {
+            kill_process_tree(&mut child);
+            return Err(format!(
+                "构建进程已经 {} 分钟没有任何输出，判定为卡死并已强制结束",
+                IDLE_TIMEOUT.as_secs() / 60
+            ));
+        }
     }
-    let status = child.wait().map_err(|error| error.to_string())?;
-    Ok(CommandResult { status, log })
 }
 
 pub fn convert_project(request: &ConversionRequest) -> Result<ConversionReport, String> {
-    let project_path = Path::new(&request.project_path);
+    let original = Path::new(&request.project_path);
+    let project_path = request
+        .validated_project_path
+        .as_deref()
+        .map(Path::new)
+        .unwrap_or(original);
     let sdk_path = Path::new(&request.sdk_path);
     let pack_path = Path::new(&request.pack_path);
     let output_path = Path::new(&request.output_path);
@@ -1735,6 +1799,10 @@ pub fn convert_project(request: &ConversionRequest) -> Result<ConversionReport, 
              而这些符号转换到 Keil 后仍会参与链接。请先执行「构建验证」，通过后再转换。"
                 .into(),
         );
+    }
+    check_output_location(original, output_path)?;
+    if project_path != original {
+        check_output_location(project_path, output_path)?;
     }
     let resources = if inspection.kind == ProjectKind::Ccs {
         let resources = validate_resources(sdk_path, pack_path)?;
@@ -1771,8 +1839,8 @@ pub fn convert_project(request: &ConversionRequest) -> Result<ConversionReport, 
         ProjectKind::Ccs => generate_keil(
             &inspection,
             resources.as_ref().unwrap(),
-            sdk_path,
-            Path::new(&request.sysconfig_path),
+            request,
+            project_path,
             &template_root,
             &staging_dir,
             &copied,
@@ -1813,6 +1881,35 @@ struct CopiedFile {
     excluded: bool,
 }
 
+/// 输出可能还不存在。先解析最近的已存在父目录，避免通过 junction 写回源工程，
+/// 也避免在拒绝转换之前就创建了多层空目录。
+fn check_output_location(project: &Path, output: &Path) -> Result<(), String> {
+    let project = std::path::absolute(project).map_err(|e| format!("无法定位源工程：{e}"))?;
+    let root = if project.is_file() {
+        project.parent().ok_or("无法确定源工程目录")?
+    } else {
+        &project
+    };
+    let root = root
+        .canonicalize()
+        .map_err(|e| format!("无法定位源工程目录：{e}"))?;
+    let output = std::path::absolute(output).map_err(|e| format!("无法定位输出目录：{e}"))?;
+    output.parent().ok_or("不能将磁盘根目录用作输出目录")?;
+    // 目标本身和暂存目录所在的父级都要检查，二者有可能通过链接指向不同位置。
+    for path in output.ancestors() {
+        match path.canonicalize() {
+            Ok(real) if real.starts_with(&root) => {
+                return Err("输出目录不能位于源工程内，请选择源工程之外的空目录".into());
+            }
+            Ok(_) if path != output => return Ok(()),
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("无法定位输出目录：{e}")),
+        }
+    }
+    Err("找不到输出目录的父目录".into())
+}
+
 fn ensure_output_available(output: &Path) -> Result<(), String> {
     if !output.exists() {
         if let Some(parent) = output.parent() {
@@ -1848,6 +1945,21 @@ fn staging_path(output: &Path) -> PathBuf {
         .join(format!(".{name}.ti-toolbox-{id}"))
 }
 
+fn source_basename(path: &str) -> String {
+    path.rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+// 只替换 SDK 的启动文件，保留 startup_check.c、startup_tools/ 下的业务代码。
+fn is_mspm0_startup(name: &str) -> bool {
+    name.starts_with("startup_mspm0")
+        && ["_ticlang.c", "_uvision.s", "_gcc.c", "_iar.c"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+}
+
 fn copy_project_sources(
     project_path: &Path,
     inspection: &ProjectInspection,
@@ -1869,17 +1981,19 @@ fn copy_project_sources(
     let mut outside = Vec::new();
     let mut attempted_sources = 0usize;
     let mut missing_sources = 0usize;
+    let regenerate_sysconfig = inspection.target_kind == ProjectKind::Ccs
+        && inspection.files.iter().any(|file| {
+            file.file_type == "syscfg"
+                && !file.excluded
+                && matches!(resolver.resolve(&file.path), ResolvedSource::Found(_))
+        });
     for file in &inspection.files {
-        let lower = file.path.to_ascii_lowercase();
-        if lower.contains("startup_") {
+        let name = source_basename(&file.path);
+        if is_mspm0_startup(&name) {
             continue;
         }
-        if inspection.target_kind == ProjectKind::Ccs
-            && inspection
-                .files
-                .iter()
-                .any(|item| item.file_type == "syscfg")
-            && (lower.ends_with("ti_msp_dl_config.c") || lower.ends_with("ti_msp_dl_config.h"))
+        if regenerate_sysconfig
+            && matches!(name.as_str(), "ti_msp_dl_config.c" | "ti_msp_dl_config.h")
         {
             continue;
         }
@@ -2219,15 +2333,68 @@ fn safe_source_path(path: &str) -> PathBuf {
     }
 }
 
+/// 只从本次 CCS 构建的 SysConfig 清单选择 SDK 库。保留 MathACL/RTS 和器件子目录，
+/// 不把 TI Clang 的二进制或工程里指定的任意链接参数传给 Keil。
+fn keil_sdk_libraries(project: &Path, sdk: &Path) -> Result<Vec<PathBuf>, String> {
+    let root = if project.is_file() {
+        project.parent().ok_or("无法确定 CCS 工程目录")?
+    } else {
+        project
+    };
+    let Some(build) = find_ccs_build_dir(root, 4) else {
+        return Ok(Vec::new());
+    };
+    let manifest = build.join("device.cmd.genlibs");
+    let text = match fs::read_to_string(&manifest) {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("无法读取 {}：{e}", manifest.display())),
+    };
+    let mut libraries = Vec::new();
+    for line in text.lines() {
+        let Some(arg) = line.trim().strip_prefix("-l") else {
+            continue;
+        };
+        let path = arg.trim().trim_matches('"').replace('\\', "/");
+        let Some((module, file)) = path.split_once("/lib/ticlang/") else {
+            continue;
+        };
+        if !module.starts_with("ti/") || !file.ends_with(".a") || module == "ti/driverlib" {
+            continue;
+        }
+        if !path.split('/').all(|part| {
+            !matches!(part, "" | "." | "..")
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+        }) {
+            return Err(format!("device.cmd.genlibs 中的 SDK 库路径无效：{path}"));
+        }
+        let library = sdk.join("source").join(module).join("lib/keil").join(file);
+        if !library.is_file() {
+            return Err(format!(
+                "SDK 缺少对应的 Keil 库：{}，请检查所选 SDK 版本",
+                library.display()
+            ));
+        }
+        if !libraries.contains(&library) {
+            libraries.push(library);
+        }
+    }
+    Ok(libraries)
+}
+
 fn generate_keil(
     inspection: &ProjectInspection,
     resources: &ResourceInfo,
-    sdk_path: &Path,
-    sysconfig_path: &Path,
+    request: &ConversionRequest,
+    project_path: &Path,
     template_root: &Path,
     output: &Path,
     copied: &[CopiedFile],
 ) -> Result<(Vec<String>, Vec<String>), String> {
+    let sdk_path = Path::new(&request.sdk_path);
+    let sysconfig_path = Path::new(&request.sysconfig_path);
     let template_dir = template_root.join("keil");
     let template = find_first_file(&template_dir, "uvprojx")?.ok_or("SDK 模板缺少 .uvprojx")?;
     let text = fs::read_to_string(&template)
@@ -2288,14 +2455,19 @@ fn generate_keil(
         .map_err(|error| format!("无法复制分散加载文件 {}：{error}", scatter.display()))?;
     set_element_text(&mut xml, "ScatterFile", &format!("./{scatter_name}"))?;
 
+    let mut libraries = Vec::new();
     if let Some(library) = element_text(&xml, "Misc") {
         let resolved = template_dir.join(library.replace('\\', "/"));
-        let library_path = resolved.canonicalize().unwrap_or(resolved);
-        set_element_text(
-            &mut xml,
-            "Misc",
-            &format!("\"{}\"", keil_windows_path(&library_path)),
-        )?;
+        libraries.push(resolved.canonicalize().unwrap_or(resolved));
+    }
+    libraries.extend(keil_sdk_libraries(project_path, sdk_path)?);
+    if !libraries.is_empty() {
+        let inputs = libraries
+            .iter()
+            .map(|p| format!("\"{}\"", keil_windows_path(p)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        set_element_text(&mut xml, "Misc", &inputs)?;
     }
     replace_keil_groups(&mut xml, copied, startup_name)?;
 
@@ -2656,9 +2828,7 @@ fn inspect_ccs(path: &Path) -> Result<ProjectInspection, String> {
     files.sort_by(|left, right| left.path.cmp(&right.path));
     let mut warnings = files
         .iter()
-        .filter(|file| {
-            file.path.to_ascii_lowercase().contains("startup_") && file.file_type == "source"
-        })
+        .filter(|file| is_mspm0_startup(&source_basename(&file.path)))
         .map(|file| {
             format!(
                 "{} 是 CCS 启动文件，转换时将替换为目标工具链版本",
@@ -3415,8 +3585,7 @@ mod tests {
 
     impl TempDir {
         fn new(name: &str) -> Self {
-            // 复用生产代码里的 unique_temp_dir，别再写一份同样的纳秒 id 拼接。
-            let path = unique_temp_dir(name);
+            let path = std::env::temp_dir().join(format!("ti-toolbox-{name}-{}", temp_id()));
             fs::create_dir_all(&path).unwrap();
             Self(path)
         }
@@ -3783,38 +3952,47 @@ mod tests {
 
     #[test]
     fn keeps_existing_keil_tools_and_reuses_an_equivalent_sysconfig_entry() {
-        let registry = r#"
+        let command = r#""D:\ti\ccs2100\sysconfig_1.26.2\sysconfig_gui.bat""#;
+        let directory = r"D:\ti\sdk";
+        let arguments = r##"--compiler keil -s ".metadata\product.json" "#E""##;
+        let choose =
+            |registry: &str| choose_keil_tool_slot(registry, command, directory, arguments);
+        let registry = r##"
 Mtx0    REG_SZ    User Tool
 Mex0    REG_SZ    C:\tools\user.exe
 Mtx1    REG_SZ    Sysconfig v1.26.2
 Mex1    REG_SZ    "D:\ti\ccs2100\sysconfig_1.26.2\sysconfig_gui.bat"
-"#;
+Mid0    REG_SZ    D:\ti\sdk
+Mag1    REG_SZ    --compiler keil -s ".metadata\product.json" "#E"
+Mid1    REG_SZ    d:\TI\SDK
+"##;
+        assert_eq!(choose(registry), Some((1, true)));
         assert_eq!(
-            choose_keil_tool_slot(
-                registry,
-                r#""D:\ti\ccs2100\sysconfig_1.26.2\sysconfig_gui.bat""#,
-            ),
-            Some((1, true))
+            choose(&registry.replace("Mid1", "Other1")),
+            Some((2, false))
         );
+        assert_eq!(choose(&registry.replace("keil", "gcc")), Some((2, false)));
+        assert_eq!(choose(&registry.replace("SDK", "old")), Some((2, false)));
+        assert_eq!(choose("MFG0    REG_DWORD    0x900"), Some((1, false)));
+    }
 
-        let outdated_own_entry = r#"
+    #[test]
+    fn updates_own_keil_tools_entry_when_sdk_or_arguments_change() {
+        let registry = r##"
 Mtx3    REG_SZ    TI工具箱 SysConfig - SDK 2.10.00.04
-Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
-"#;
-        assert_eq!(
-            choose_keil_tool_slot(
-                outdated_own_entry,
-                r#""D:\ti\sysconfig_1.28.0\sysconfig_gui.bat""#,
-            ),
-            Some((3, false))
-        );
-
-        let without_sysconfig =
-            "Mtx0    REG_SZ    User Tool\nMex0    REG_SZ    C:\\tools\\user.exe";
-        assert_eq!(
-            choose_keil_tool_slot(without_sysconfig, "sysconfig-command"),
-            Some((1, false))
-        );
+Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\sysconfig_gui.bat"
+Mid3    REG_SZ    D:\ti\sdk
+Mag3    REG_SZ    --compiler keil -s ".metadata\product.json" "#E"
+"##;
+        let command = r#""D:\ti\sysconfig_1.28.0\sysconfig_gui.bat""#;
+        let directory = r"D:\ti\sdk";
+        let arguments = r##"--compiler keil -s ".metadata\product.json" "#E""##;
+        let choose =
+            |registry: &str| choose_keil_tool_slot(registry, command, directory, arguments);
+        assert_eq!(choose(registry), Some((3, true)));
+        assert_eq!(choose(&registry.replace("sdk", "old")), Some((3, false)));
+        assert_eq!(choose(&registry.replace("#E", "#F")), Some((3, false)));
+        assert_eq!(choose(&registry.replace("1.28", "1.26")), Some((3, false)));
     }
 
     #[test]
@@ -3836,6 +4014,31 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
         assert!(updated_cfg.contains(r#"Command="D:\TI Tools\sysconfig_1.28.0\sysconfig_gui.bat""#));
         assert!(updated_cfg.contains(r"Initial Folder=D:\ti\mspm0_sdk_2_10_00_04"));
         assert!(updated_cfg.contains("Arguments=keep"));
+    }
+
+    #[test]
+    fn maps_iqmath_from_the_ccs_build_and_rejects_missing_or_escaping_libraries() {
+        let root = TempDir::new("iqmath");
+        let sdk = root.join("MSPM0 SDK");
+        let build = root.join("project/Debug");
+        fs::create_dir_all(&build).unwrap();
+        fs::write(build.join("makefile"), "").unwrap();
+        fs::write(build.join("ccsObjs.opt"), "").unwrap();
+        let project = root.join("project");
+        let manifest = build.join("device.cmd.genlibs");
+        let iq = "ti/iqmath/lib/ticlang/m0p/mathacl/mspm0g1x0x_g3x0x/iqmath.a";
+        let keil = sdk.join("source/ti/iqmath/lib/keil/m0p/mathacl/mspm0g1x0x_g3x0x/iqmath.a");
+        fs::write(&manifest, format!("-l\"{iq}\"\n-l\"{iq}\"\n-l\"ti/driverlib/lib/ticlang/m0p/mspm0g1x0x_g3x0x/driverlib.a\"\n")).unwrap();
+        assert!(keil_sdk_libraries(&project, &sdk)
+            .unwrap_err()
+            .contains("iqmath.a"));
+        fs::create_dir_all(keil.parent().unwrap()).unwrap();
+        fs::write(&keil, "").unwrap();
+        assert_eq!(keil_sdk_libraries(&project, &sdk).unwrap(), vec![keil]);
+        fs::write(&manifest, "-l\"ti/../../outside/lib/ticlang/other.a\"").unwrap();
+        assert!(keil_sdk_libraries(&project, &sdk)
+            .unwrap_err()
+            .contains("路径无效"));
     }
 
     #[test]
@@ -3876,8 +4079,17 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
                 pack_version: "1.3.1".into(),
                 devices: vec!["MSPM0G3507".into()],
             },
-            &sdk,
-            &sysconfig,
+            &ConversionRequest {
+                project_path: path_text(&root),
+                validated_project_path: None,
+                project_kind: Some(ProjectKind::Ccs),
+                sdk_path: path_text(&sdk),
+                pack_path: String::new(),
+                sysconfig_path: path_text(&sysconfig),
+                output_path: path_text(&output),
+                source_validated: true,
+            },
+            &root,
             &root.join("template"),
             &output,
             &[
@@ -3945,6 +4157,63 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
         assert_eq!(result.defines, ["APP_DEBUG", "__MSPM0G3507__"]);
         assert_eq!(result.files.len(), 1);
         assert_eq!(result.target_kind, ProjectKind::Keil);
+    }
+
+    #[test]
+    fn copy_sources_only_replaces_sdk_startup_files() {
+        let root = TempDir::new("copy-ccs-startup");
+        let output = TempDir::new("copy-ccs-output");
+        fs::write(root.join(".cproject"), "<cproject>MSPM0G3507</cproject>").unwrap();
+        fs::create_dir(root.join("startup_tools")).unwrap();
+        let startup = "startup_MSPM0G350x_ticlang.c";
+        let keep = [
+            "startup_check.c",
+            "startup_tools/app.h",
+            "my_startup_test.c",
+        ];
+        for path in keep.into_iter().chain([startup]) {
+            fs::write(root.join(path), "").unwrap();
+        }
+        let inspection = inspect_ccs(&root).unwrap();
+        assert_eq!(inspection.warnings.len(), 1);
+        assert!(inspection.warnings[0].contains(startup));
+        copy_project_sources(&root, &inspection, &output).unwrap();
+        for path in keep {
+            assert!(output.join("src").join(path).is_file(), "{path}");
+        }
+        assert!(!output.join("src").join(startup).exists());
+    }
+
+    #[test]
+    fn copy_sources_keeps_generated_files_without_active_syscfg() {
+        let root = TempDir::new("copy-keil-syscfg");
+        let project = synthetic_keil_project(&root);
+        let mut inspection = inspect_keil(&project).unwrap();
+        for name in [
+            "startup_mspm0g350x_uvision.s",
+            "ti_msp_dl_config.c",
+            "ti_msp_dl_config.h",
+            "my_ti_msp_dl_config.c",
+            "board.syscfg",
+        ] {
+            fs::write(project.join(name), "").unwrap();
+            inspection.files.push(ProjectFile {
+                path: name.into(),
+                group: "App".into(),
+                file_type: source_type(Path::new(name)).unwrap().into(),
+                excluded: false,
+            });
+        }
+        for excluded in [true, false] {
+            inspection.files.last_mut().unwrap().excluded = excluded;
+            let output = TempDir::new("copy-keil-output");
+            copy_project_sources(&project, &inspection, &output).unwrap();
+            let src = output.join("src");
+            assert!(!src.join("startup_mspm0g350x_uvision.s").exists());
+            assert!(src.join("my_ti_msp_dl_config.c").is_file());
+            assert_eq!(src.join("ti_msp_dl_config.c").is_file(), excluded);
+            assert_eq!(src.join("ti_msp_dl_config.h").is_file(), excluded);
+        }
     }
 
     #[test]
@@ -4160,6 +4429,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
             pack_path: String::new(),
             sysconfig_path: String::new(),
             output_path: output.to_string_lossy().into_owned(),
+            validated_project_path: None,
             source_validated: true,
         })
         .unwrap();
@@ -4866,6 +5136,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
             pack_path: String::new(),
             sysconfig_path: String::new(),
             output_path: output.to_string_lossy().into_owned(),
+            validated_project_path: None,
             source_validated: true,
         })
         .unwrap();
@@ -4939,6 +5210,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
             pack_path: String::new(),
             sysconfig_path: String::new(),
             output_path: output.to_string_lossy().into_owned(),
+            validated_project_path: None,
             source_validated: true,
         })
         .unwrap();
@@ -5004,6 +5276,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
             pack_path: String::new(),
             sysconfig_path: String::new(),
             output_path: output.to_string_lossy().into_owned(),
+            validated_project_path: None,
             source_validated: true,
         })
         .unwrap();
@@ -5058,6 +5331,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
             pack_path: String::new(),
             sysconfig_path: String::new(),
             output_path: output.to_string_lossy().into_owned(),
+            validated_project_path: None,
             source_validated: true,
         })
         .unwrap_err();
@@ -5098,6 +5372,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
             pack_path: String::new(),
             sysconfig_path: String::new(),
             output_path: root.join("output").to_string_lossy().into_owned(),
+            validated_project_path: None,
             source_validated: validated,
         };
 
@@ -5112,6 +5387,38 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
             !error.contains("严格构建验证"),
             "验证过的工程不该再被这条规则拦：{error}"
         );
+    }
+
+    #[test]
+    fn refuses_nested_output_before_creating_directories_with_or_without_a_ccs_copy() {
+        let root = TempDir::new("nested-output");
+        let project = root.join("source");
+        let copy = root.join("validated");
+        for dir in [&project, &copy] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join(".cproject"), "<cproject>MSPM0G3507</cproject>").unwrap();
+            fs::write(dir.join(".project"), "<projectDescription/>").unwrap();
+            fs::write(dir.join("main.c"), "int main(void) {return 0;}").unwrap();
+        }
+        for validated_project_path in [None, Some(path_text(&copy))] {
+            let error = convert_project(&ConversionRequest {
+                project_path: path_text(&project),
+                validated_project_path,
+                project_kind: Some(ProjectKind::Ccs),
+                source_validated: true,
+                output_path: path_text(&project.join("new/converted")),
+                sdk_path: String::new(),
+                pack_path: String::new(),
+                sysconfig_path: String::new(),
+            })
+            .unwrap_err();
+            assert!(error.contains("源工程内"), "{error}");
+            assert!(!project.join("new").exists());
+        }
+        let empty = project.join("empty");
+        fs::create_dir(&empty).unwrap();
+        assert!(check_output_location(&project.join(".project"), &empty).is_err());
+        assert!(check_output_location(&project, &root.join("source-copy")).is_ok());
     }
 
     /// 「不覆盖用户已有内容」是这个工具对外承诺过的安全属性，必须有测试钉住。
@@ -5131,6 +5438,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
             pack_path: String::new(),
             sysconfig_path: String::new(),
             output_path: output.to_string_lossy().into_owned(),
+            validated_project_path: None,
             source_validated: true,
         })
         .unwrap_err();
@@ -5162,6 +5470,7 @@ Mex3    REG_SZ    "D:\ti\sysconfig_1.28.0\nw\nw.exe" "D:\ti\sysconfig_1.28.0"
             pack_path: fixture("TI_TOOLBOX_TEST_PACK"),
             sysconfig_path: String::new(),
             output_path: output.to_string_lossy().into_owned(),
+            validated_project_path: None,
             source_validated: true,
         })
         .unwrap();
@@ -5237,6 +5546,7 @@ void SYSCFG_DL_init(void);"#,
             pack_path: fixture("TI_TOOLBOX_TEST_PACK"),
             sysconfig_path: sysconfig.to_string_lossy().into_owned(),
             output_path: output.to_string_lossy().into_owned(),
+            validated_project_path: None,
             source_validated: true,
         })
         .unwrap();
@@ -5292,6 +5602,7 @@ void SYSCFG_DL_init(void);"#,
             pack_path: String::new(),
             sysconfig_path: String::new(),
             output_path: output.to_string_lossy().into_owned(),
+            validated_project_path: None,
             source_validated: true,
         })
         .unwrap();
@@ -5344,6 +5655,76 @@ demo.out: $(OBJS) $(GEN_CMDS)
             find_imported_ccs_project(&workspace, &metadata, "ccs12-project").unwrap(),
             ccs12_project
         );
+    }
+
+    #[test]
+    fn build_polling_reads_only_new_lines_and_flushes_the_tail() {
+        let root = TempDir::new("keil-tail");
+        let path = root.join("build.log");
+        let mut emitted = String::new();
+        let mut context = BuildContext {
+            progress: &mut |chunk| emitted.push_str(chunk),
+            cancelled: &|| false,
+        };
+        let mut log = KeilBuildLog::default();
+        fs::write(&path, "first\nse").unwrap();
+        assert!(log.poll(&path, &mut context).unwrap());
+        assert!(!log.poll(&path, &mut context).unwrap());
+        assert_eq!(log.text, "first\n");
+        let full = "first\nsecond\nBuild Time Elapsed: 00:00:01";
+        fs::write(&path, full).unwrap();
+        assert!(log.poll(&path, &mut context).unwrap());
+        assert!(log.finished);
+        assert_eq!(log.finish(&mut context), full);
+        assert_eq!(emitted, full);
+    }
+
+    #[test]
+    fn build_polling_resets_after_truncation() {
+        let root = TempDir::new("keil-truncate");
+        let path = root.join("build.log");
+        let mut context = BuildContext {
+            progress: &mut |_| {},
+            cancelled: &|| false,
+        };
+        let mut log = KeilBuildLog::default();
+        fs::write(&path, "Build Time Elapsed: 00:00:01\nstale").unwrap();
+        log.poll(&path, &mut context).unwrap();
+        assert!(log.finished);
+        fs::write(&path, "*** error").unwrap();
+        log.poll(&path, &mut context).unwrap();
+        assert!(!log.finished);
+        assert_eq!(log.finish(&mut context), "*** error");
+    }
+
+    #[test]
+    fn build_polling_shortens_log_grace_only_for_failures() {
+        for code in [0, 1] {
+            assert_eq!(keil_log_grace(Some(code)), Duration::from_secs(120));
+        }
+        for code in [2, 3, 11, 12, 15] {
+            assert_eq!(keil_log_grace(Some(code)), Duration::from_secs(1));
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn build_polling_can_cancel_after_keil_log_finishes() {
+        let root = TempDir::new("keil-cancel");
+        let path = root.join("build.log");
+        fs::write(&path, "Build Time Elapsed: 00:00:01\n").unwrap();
+        let cancelled = std::cell::Cell::new(false);
+        let mut context = BuildContext {
+            progress: &mut |_| cancelled.set(true),
+            cancelled: &|| cancelled.get(),
+        };
+        let child = console_command(system32("ping.exe"))
+            .args(["-n", "15", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let error = monitor_keil_build(child, &path, &mut context).unwrap_err();
+        assert_eq!(error, BUILD_CANCELLED);
     }
 
     /// 日志里的汇总行是判定 Keil 构建成败的一半依据（另一半是 UV4 的退出码，
@@ -5437,8 +5818,41 @@ Build Time Elapsed: 00:00:01"#
     }
 
     #[test]
+    fn long_spi_project_fits_ccs_linker_paths() {
+        let dir = validation_dir();
+        let base = Path::new(r"C:\Users\tester\AppData\Local\Temp\ti4-abcdef\scratch\ccs")
+            .join(dir.file_name().unwrap());
+        for suffix in ["ticlang", "keil_ccs"] {
+            let project = format!(
+                "spi_controller_repeated_fifo_dma_interrupts_LP_MSPM0G3507_nortos_{suffix}"
+            );
+            for location in [CCS_METADATA, CCS_WORKSPACE] {
+                for extension in [".out", "_linkInfo.xml"] {
+                    let path = base
+                        .join(location)
+                        .join(&project)
+                        .join("Debug")
+                        .join(format!("{project}{extension}"));
+                    assert!(
+                        path.to_string_lossy().encode_utf16().count() < 260,
+                        "{}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn only_cleans_its_own_validation_directory() {
-        let validation = unique_temp_dir("ccs-validation");
+        assert!(is_validation_dir(Path::new(
+            "ti-toolbox-ccs-validation-1797857451319285700"
+        )));
+        assert!(!is_validation_dir(Path::new("tt-ccs-personal")));
+        assert!(!is_validation_dir(Path::new(
+            "tt-ccs-0123456789abcdef-more"
+        )));
+        let validation = validation_dir();
         fs::create_dir_all(&validation).unwrap();
         fs::write(validation.join("fixture"), "test").unwrap();
         cleanup_validation_copy(&validation).unwrap();
@@ -5446,6 +5860,10 @@ Build Time Elapsed: 00:00:01"#
 
         let unrelated = TempDir::new("unrelated");
         assert!(cleanup_validation_copy(&unrelated).is_err());
+        let nested = unrelated.join(validation.file_name().unwrap());
+        fs::create_dir(&nested).unwrap();
+        assert!(cleanup_validation_copy(&nested).is_err());
+        assert!(nested.exists());
     }
 
     /// 前端靠「错误信息等于 BUILD_CANCELLED」把取消和真正的构建失败区分开，
@@ -5517,7 +5935,7 @@ Build Time Elapsed: 00:00:01"#
     ///
     /// 这里拉起的都是「壳」：eclipsec 派生 armcl.exe，gmake 派生一串编译器进程。
     /// `Child::kill` 在 Windows 上是 TerminateProcess，只结束壳本身——编译器还活着、
-    /// 还占着 `%TEMP%\ti-toolbox-ccs-validation-<id>` 里的文件，随后 ScopedDir::drop
+    /// 还占着 CCS 临时验证目录里的文件，随后 ScopedDir::drop
     /// 的 remove_dir_all 会静默失败，残留要等 24 小时后才被扫掉。
     #[test]
     #[cfg(windows)]
